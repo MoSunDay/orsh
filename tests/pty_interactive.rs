@@ -107,7 +107,7 @@ fn pty_renders_ys_theme_and_executes_command_and_autosuggest() {
     let (mut child, mut master) =
         spawn_interactive(&["-i", "--norc"], &tmp, &[("ZSH_THEME", "ys")]);
     let boot = read_until_contains(&mut master, b"$ ", Duration::from_secs(3));
-    assert!(boot.contains("#"), "missing ys # prefix: {boot:?}");
+    assert!(boot.contains('#'), "missing ys # prefix: {boot:?}");
     assert!(boot.contains("$ "), "missing ys $ prompt: {boot:?}");
 
     master.write_all(b"echo RUST_PTY_SUG").unwrap();
@@ -170,6 +170,53 @@ fn pty_native_bash_ps1_protocol_when_zsh_theme_empty() {
         boot.contains("BASHPROTO:orsh$ "),
         "native Bash PS1 prompt missing: {boot:?}"
     );
+
+    let _ = master.write_all(b"exit\r");
+    let _ = child.wait();
+    let _ = fs::remove_file(&tmp);
+}
+
+#[test]
+fn pty_programmable_complete_w_and_f_and_theme_hot_switch() {
+    let tmp = std::env::temp_dir().join(format!("orsh_pty_rs_4_{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+
+    let (mut child, mut master) = spawn_interactive(&["-i", "--norc"], &tmp, &[]);
+    let _ = read_until_contains(&mut master, b"$ ", Duration::from_secs(3));
+
+    // Register programmable -W and -F completion specs and wait for sentinel output
+    master
+        .write_all(
+            b"complete -W 'alpha beta gamma' mycmd; _fcomp() { COMPREPLY=( $(compgen -W 'deploy describe' -- \"$2\") ); }; complete -F _fcomp opsx; echo READY_COMP\r",
+        )
+        .unwrap();
+    let _ = read_until_contains(&mut master, b"\r\nREADY_COMP", Duration::from_secs(3));
+    let _ = read_until_contains(&mut master, b"$ ", Duration::from_secs(2));
+
+    // Tab completes unique `-W` candidate (`alpha `)
+    master.write_all(b"mycmd al\t").unwrap();
+    let c1 = read_until_contains(&mut master, b"alpha ", Duration::from_secs(2));
+    assert!(c1.contains("alpha "), "complete -W tab failed: {c1:?}");
+
+    // Ctrl+U clears line, then `-F` opens grid menu with deploy & describe
+    master.write_all(b"\x15opsx de\t").unwrap();
+    let c2 = read_until_contains(&mut master, b"describe", Duration::from_secs(2));
+    assert!(
+        c2.contains("deploy") && c2.contains("describe"),
+        "complete -F tab menu failed: {c2:?}"
+    );
+    master.write_all(b"\x1b\x15").unwrap();
+
+    // Hot-switch theme -> PS1 -> avit
+    master
+        .write_all(b"unset ZSH_THEME; PS1='HOTSWITCH> '\r")
+        .unwrap();
+    let p1 = read_until_contains(&mut master, b"HOTSWITCH> ", Duration::from_secs(3));
+    assert!(p1.contains("HOTSWITCH> "), "PS1 switch failed: {p1:?}");
+
+    master.write_all(b"ZSH_THEME=avit\r").unwrap();
+    let p2 = read_until_contains(&mut master, "▶".as_bytes(), Duration::from_secs(3));
+    assert!(p2.contains('▶'), "avit theme switch failed: {p2:?}");
 
     let _ = master.write_all(b"exit\r");
     let _ = child.wait();

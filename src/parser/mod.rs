@@ -11,7 +11,10 @@ mod tests_extra;
 use std::collections::HashMap;
 
 use crate::ast::{AndOrList, Command, ListItem, LogicOp, PipeSegment, Pipeline, Program};
-use crate::lexer::{tokenize, tokenize_with_aliases, LexError, Token, TokenKind};
+use crate::lexer::{
+    tokenize, tokenize_eof, tokenize_with_aliases, tokenize_with_aliases_eof, LexError, Token,
+    TokenKind,
+};
 
 /// Parser error distinguishing incomplete multi-line input from hard syntax errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,19 +43,36 @@ impl From<LexError> for ParseError {
     }
 }
 
-/// Parses a complete shell program string without alias expansion.
+/// Parses a complete shell program string without alias expansion (strict here-doc mode).
 pub fn parse_str(input: &str) -> Result<Program, ParseError> {
     let tokens = tokenize(input)?;
     let mut parser = Parser::new(tokens);
     parser.parse_top_level()
 }
 
-/// Parses a shell program string with command-position alias expansion.
+/// Parses a shell program allowing EOF-terminated here-documents (non-interactive scripts/`$(...)`).
+pub fn parse_str_eof(input: &str) -> Result<Program, ParseError> {
+    let tokens = tokenize_eof(input)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_top_level()
+}
+
+/// Parses a shell program string with command-position alias expansion (strict here-doc mode).
 pub fn parse_str_with_aliases(
     input: &str,
     aliases: &HashMap<String, String>,
 ) -> Result<Program, ParseError> {
     let tokens = tokenize_with_aliases(input, aliases)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_top_level()
+}
+
+/// Parses a shell program with alias expansion and EOF-terminated here-documents.
+pub fn parse_str_with_aliases_eof(
+    input: &str,
+    aliases: &HashMap<String, String>,
+) -> Result<Program, ParseError> {
+    let tokens = tokenize_with_aliases_eof(input, aliases)?;
     let mut parser = Parser::new(tokens);
     parser.parse_top_level()
 }
@@ -153,7 +173,13 @@ impl Parser {
                     self.advance();
                     false
                 }
-                _ => false,
+                _ if self.is_list_stop(stop_words) => false,
+                _ => {
+                    return Err(ParseError::Syntax {
+                        message: format!("unexpected token {:?}", self.peek().kind),
+                        line: self.current_line(),
+                    });
+                }
             };
             items.push(ListItem { list, background });
         }
@@ -197,14 +223,20 @@ impl Parser {
     pub(crate) fn parse_pipeline(&mut self) -> Result<Pipeline, ParseError> {
         let mut negated = false;
         let mut timed = false;
+        let mut saw_prefix = false;
         loop {
             if self.is_word("!") {
                 self.advance();
                 negated = !negated;
+                saw_prefix = true;
             } else if self.is_word("time") {
                 self.advance();
                 timed = true;
+                saw_prefix = true;
                 if self.is_word("-p") {
+                    self.advance();
+                }
+                if self.is_word("--") {
                     self.advance();
                 }
             } else {
@@ -213,6 +245,28 @@ impl Parser {
         }
 
         let mut segments = Vec::new();
+        if saw_prefix
+            && (matches!(
+                self.peek().kind,
+                TokenKind::Eof
+                    | TokenKind::Newline
+                    | TokenKind::Semi
+                    | TokenKind::Amp
+                    | TokenKind::AndIf
+                    | TokenKind::OrIf
+                    | TokenKind::RParen
+                    | TokenKind::DSemi
+                    | TokenKind::SemiAnd
+                    | TokenKind::DSemiAnd
+            ) || (self.brace_depth > 0 && self.is_word("}")))
+        {
+            return Ok(Pipeline {
+                negated,
+                timed,
+                segments,
+            });
+        }
+
         let first = self.parse_command()?;
         segments.push(PipeSegment {
             command: first,

@@ -1,5 +1,7 @@
 //! Immutable AST definitions for Bash-aligned shell programs.
 
+pub mod fmt;
+
 use crate::lexer::RedirOp;
 
 /// A sequence of commands separated by `;`, `&`, or newlines.
@@ -79,12 +81,17 @@ pub struct Assignment {
 pub enum AssignValue {
     Scalar(String),
     Array(Vec<ArrayItem>),
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayItem {
     Word(String),
-    Keyed { key: String, value: String },
+    Keyed {
+        key: String,
+        value: String,
+        append: bool,
+    },
 }
 
 /// Target file descriptor for a redirection.
@@ -161,6 +168,10 @@ pub enum CompoundCommand {
     BraceGroup(Program),
     ArithCmd(String),
     CondCmd(CondExpr),
+    Coproc {
+        name: String,
+        command: Box<Command>,
+    },
 }
 
 /// Function definition (`name() body` or `function name [()] body`).

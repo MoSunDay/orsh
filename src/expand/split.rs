@@ -78,11 +78,13 @@ fn split_group(group: &[Piece], ifs: &str, out: &mut Vec<String>) {
             continue;
         };
         if *quoted {
-            if pending_delim {
-                out.push(std::mem::take(&mut current));
+            if in_ifs_ws || pending_delim {
+                if current_has_content || pending_delim {
+                    out.push(std::mem::take(&mut current));
+                }
+                in_ifs_ws = false;
                 pending_delim = false;
             }
-            in_ifs_ws = false;
             current_has_content = true;
             current.push_str(&escape_glob_chars(text));
             continue;
@@ -114,7 +116,11 @@ fn split_group(group: &[Piece], ifs: &str, out: &mut Vec<String>) {
                 pending_delim = false;
             }
             current_has_content = true;
-            current.push(ch);
+            if ch == '\\' {
+                current.push_str("\\\\");
+            } else {
+                current.push(ch);
+            }
         }
     }
 
@@ -222,6 +228,47 @@ fn read_hex(
         count += 1;
     }
     (count > 0).then_some(val)
+}
+
+/// Formats `s` for `printf %q` matching Bash backslash-quoting (empty -> `''`, ctrl -> `$'...'`).
+pub fn printf_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_owned();
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return shell_quote(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | '+' | ',' | '@' | ':') {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Formats `s` for `set` variable listing matching Bash/POSIX quoting (`\'` for `'`, unquoted safe words).
+pub fn set_quote(s: &str) -> String {
+    if s == "'" {
+        return "\\'".to_owned();
+    }
+    if !s.is_empty()
+        && !s.starts_with('#')
+        && !s.starts_with('~')
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'/' | b'.' | b'-' | b'+' | b'=' | b':' | b',' | b'@' | b'%' | b'#'
+                )
+        })
+    {
+        return s.to_owned();
+    }
+    shell_quote(s)
 }
 
 /// Formats `s` as a reusable single-quoted or `$'...'` Bash literal (used by `${var@Q}` and fzf).

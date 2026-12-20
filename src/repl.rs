@@ -17,6 +17,7 @@ use crate::line_editor::term::KeyEvent;
 use crate::line_editor::{read_line_interactive, EditorDelegate, EditorOutcome, MenuAction};
 use crate::parser::{parse_str_with_aliases, ParseError};
 use crate::prompt::PromptEngine;
+use crate::state::var::VarValue;
 use crate::state::ShellState;
 use crate::sys::fd::write_all_fd;
 use crate::sys::signal::install_interactive_signals;
@@ -24,7 +25,6 @@ use crate::sys::tty::terminal_size;
 
 /// Live delegate bridging `LineEditor` with `History`, `CompletionEngine`, `fzf`, and ZLE widgets.
 pub struct ReplDelegate<'a> {
-    pub history: &'a mut History,
     pub hist_nav: HistoryNav,
     pub completer: CompletionEngine,
     pub jobs: &'a mut JobTable,
@@ -32,9 +32,8 @@ pub struct ReplDelegate<'a> {
 }
 
 impl<'a> ReplDelegate<'a> {
-    pub fn new(history: &'a mut History, jobs: &'a mut JobTable) -> Self {
+    pub fn new(jobs: &'a mut JobTable) -> Self {
         Self {
-            history,
             hist_nav: HistoryNav::default(),
             completer: CompletionEngine::new(),
             jobs,
@@ -45,11 +44,12 @@ impl<'a> ReplDelegate<'a> {
 
 impl EditorDelegate for ReplDelegate<'_> {
     fn suggest(&mut self, buf: &str, state: &ShellState) -> Option<String> {
+        let history = state.history.as_ref()?;
         let strat_var = state.get_var_str("ZSH_AUTOSUGGEST_STRATEGY");
         let strategies = parse_strategies(strat_var.as_deref());
         let completer = &mut self.completer;
         suggest_with_strategies(
-            self.history,
+            history,
             buf,
             self.last_cmd.as_deref(),
             &strategies,
@@ -57,25 +57,33 @@ impl EditorDelegate for ReplDelegate<'_> {
         )
     }
 
-    fn history_up(&mut self, current: &str, _prefix: &str) -> Option<String> {
-        self.hist_nav.prev(self.history, current)
+    fn history_up(&mut self, current: &str, _prefix: &str, state: &ShellState) -> Option<String> {
+        let history = state.history.as_ref()?;
+        self.hist_nav.prev(history, current)
     }
 
-    fn history_down(&mut self, _prefix: &str) -> Option<String> {
-        self.hist_nav.next(self.history)
+    fn history_down(&mut self, _prefix: &str, state: &ShellState) -> Option<String> {
+        let history = state.history.as_ref()?;
+        self.hist_nav.next(history)
     }
 
     fn history_reset(&mut self) {
         self.hist_nav.reset();
     }
 
-    fn on_tab(&mut self, buf: &mut EditBuffer, reverse: bool, state: &ShellState) -> MenuAction {
+    fn on_tab(
+        &mut self,
+        buf: &mut EditBuffer,
+        reverse: bool,
+        state: &mut ShellState,
+    ) -> MenuAction {
         if state.fzf_enabled && run_trigger_completion(buf, state) {
             self.completer.clear_menu();
             return MenuAction::default();
         }
         let (cols, _) = terminal_size(1);
-        self.completer.on_tab(buf, reverse, state, cols as usize)
+        self.completer
+            .on_tab_mut(buf, reverse, state, self.jobs, cols as usize)
     }
 
     fn on_menu_nav(&mut self, buf: &mut EditBuffer, key: &KeyEvent) -> Option<MenuAction> {
@@ -88,7 +96,9 @@ impl EditorDelegate for ReplDelegate<'_> {
     }
 
     fn on_fzf_history(&mut self, buf: &mut EditBuffer, state: &mut ShellState) {
-        let _ = fzf_history_widget(buf, self.history, state);
+        if let Some(history) = state.history.clone() {
+            let _ = fzf_history_widget(buf, &history, state);
+        }
     }
 
     fn on_fzf_file(&mut self, buf: &mut EditBuffer, state: &mut ShellState) {
@@ -126,9 +136,10 @@ pub fn run_interactive_repl(state: &mut ShellState, jobs: &mut JobTable) -> i32 
     let hist_path = History::default_path(state);
     let mut history = History::with_path(hist_path.clone());
     let _ = history.load_from_file(&hist_path);
+    state.history = Some(history);
 
     let mut prompt_engine = PromptEngine::new();
-    let mut delegate = ReplDelegate::new(&mut history, jobs);
+    let mut delegate = ReplDelegate::new(jobs);
     let mut pending_multiline = String::new();
 
     loop {
@@ -137,15 +148,14 @@ pub fn run_interactive_repl(state: &mut ShellState, jobs: &mut JobTable) -> i32 
             for msg in delegate.jobs.take_notifications() {
                 let _ = writeln!(std::io::stderr(), "{msg}");
             }
-            if state.functions.contains_key("precmd") {
-                let _ = eval_str_flow("precmd", state, delegate.jobs);
-            }
+            run_prompt_hooks(state, delegate.jobs);
             update_terminal_title(state);
         }
 
         // 2. Render primary prompt (or `$PS2` continuation prompt).
+        let hist_num = state.history.as_ref().map_or(0, History::len) + 1;
         let (left_prompt, right_prompt) = if pending_multiline.is_empty() {
-            let rendered = prompt_engine.render(state, delegate.jobs, delegate.history.len() + 1);
+            let rendered = prompt_engine.render(state, delegate.jobs, hist_num);
             let r = (!rendered.right.is_empty()).then_some(rendered.right);
             (rendered.left, r)
         } else {
@@ -215,7 +225,10 @@ pub fn run_interactive_repl(state: &mut ShellState, jobs: &mut JobTable) -> i32 
                 let flow = eval_str_flow(&full_cmd, state, delegate.jobs);
                 let elapsed = t0.elapsed().as_secs().min(u32::MAX as u64) as u32;
 
-                delegate.history.push(&full_cmd, ts, elapsed);
+                let histcontrol = state.get_var_str("HISTCONTROL");
+                if let Some(history) = state.history.as_mut() {
+                    history.push_with_control(&full_cmd, ts, elapsed, histcontrol.as_deref());
+                }
                 delegate.last_cmd = Some(full_cmd);
                 // Invalidate git prompt cache after a command runs so working-tree edits show immediately.
                 prompt_engine.git_cache.clear();
@@ -229,6 +242,27 @@ pub fn run_interactive_repl(state: &mut ShellState, jobs: &mut JobTable) -> i32 
     }
 
     state.last_status
+}
+
+/// Runs Bash `PROMPT_COMMAND` (scalar or indexed array) and Zsh `precmd` hooks
+/// before rendering each primary prompt, preserving the user's `$?` (`last_status`).
+pub fn run_prompt_hooks(state: &mut ShellState, jobs: &mut JobTable) {
+    let saved_status = state.last_status;
+    let prompt_cmds: Vec<String> = match state.scopes.get("PROMPT_COMMAND") {
+        Some(entry) => match &entry.value {
+            VarValue::Indexed(map) => map.values().filter(|s| !s.is_empty()).cloned().collect(),
+            VarValue::Scalar(s) if !s.is_empty() => vec![s.clone()],
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    for cmd in prompt_cmds {
+        let _ = eval_str_flow(&cmd, state, jobs);
+    }
+    if state.functions.contains_key("precmd") {
+        let _ = eval_str_flow("precmd", state, jobs);
+    }
+    state.last_status = saved_status;
 }
 
 fn update_terminal_title(state: &ShellState) {

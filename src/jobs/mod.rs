@@ -26,6 +26,7 @@ pub struct Job {
 #[derive(Debug, Default)]
 pub struct JobTable {
     jobs: Vec<Job>,
+    exited_pids: Vec<(libc::pid_t, i32)>,
     current_id: Option<usize>,
     previous_id: Option<usize>,
 }
@@ -109,8 +110,14 @@ impl JobTable {
                         job.notified = false;
                     }
                 }
-                break;
+                return;
             }
+        }
+        if matches!(st, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
+            if self.exited_pids.len() >= 64 {
+                self.exited_pids.remove(0);
+            }
+            self.exited_pids.push((pid, st.exit_code()));
         }
     }
 
@@ -259,6 +266,9 @@ impl JobTable {
             return 0;
         };
         if let Ok(pid) = spec.parse::<libc::pid_t>() {
+            if let Some(pos) = self.exited_pids.iter().position(|&(p, _)| p == pid) {
+                return self.exited_pids.remove(pos).1;
+            }
             if let Some(done) = self
                 .jobs
                 .iter()
@@ -292,6 +302,59 @@ impl JobTable {
             }
         }
         127
+    }
+
+    /// Waits for any single child (or one of `targets` if non-empty), returning `(pid, exit_code)`.
+    pub fn wait_any_single(&mut self, targets: &[String]) -> Option<(libc::pid_t, i32)> {
+        let wanted: Vec<libc::pid_t> = targets
+            .iter()
+            .filter_map(|t| {
+                t.parse::<libc::pid_t>().ok().or_else(|| {
+                    self.resolve_spec(Some(t))
+                        .ok()
+                        .and_then(|jid| self.jobs.iter().find(|j| j.id == jid).map(|j| j.pgid))
+                })
+            })
+            .collect();
+        self.poll_and_reap();
+        let matches_pid = |p: libc::pid_t| wanted.is_empty() || wanted.contains(&p);
+        if let Some(pos) = self.exited_pids.iter().position(|&(p, _)| matches_pid(p)) {
+            return Some(self.exited_pids.remove(pos));
+        }
+        if let Some(pos) = self
+            .jobs
+            .iter()
+            .position(|j| matches!(j.status, JobStatus::Done(_)) && matches_pid(j.pgid))
+        {
+            let j = self.jobs.remove(pos);
+            let code = match j.status {
+                JobStatus::Done(c) => c,
+                _ => 0,
+            };
+            return Some((j.pgid, code));
+        }
+        loop {
+            let mut status: libc::c_int = 0;
+            // SAFETY: Valid stack integer pointer passed to POSIX `waitpid(-1, ...)`.
+            let rc = unsafe { libc::waitpid(-1, &mut status, 0) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            let st = crate::sys::proc::decode_wait_status(status);
+            let code = st.exit_code();
+            self.jobs.retain(|j| j.pgid != rc);
+            if matches_pid(rc) {
+                return Some((rc, code));
+            }
+            if self.exited_pids.len() >= 64 {
+                self.exited_pids.remove(0);
+            }
+            self.exited_pids.push((rc, code));
+        }
     }
 
     pub fn disown_job(&mut self, job_id: usize) -> Result<(), String> {

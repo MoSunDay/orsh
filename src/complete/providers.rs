@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use crate::complete::git_comp::complete_git;
 use crate::complete::path_cache::{normalize_tolerant, PathExecCache};
+use crate::complete::progcomp::{complete_programmable_mut, complete_programmable_static};
 use crate::complete::tools::{
     complete_known_tool, complete_paths, is_git_cmd, list_tmux_sessions, BUILTIN_NAMES,
 };
 use crate::fzf::trigger::{collect_env_vars, collect_proc_pids, collect_ssh_hosts};
+use crate::jobs::JobTable;
 use crate::state::ShellState;
 
 /// Visual category for colored completion menu rendering.
@@ -158,7 +160,27 @@ pub fn filter_and_rank<I: Iterator<Item = Candidate>>(items: I, prefix: &str) ->
     exact
 }
 
-/// Main context-aware completion dispatcher.
+/// Full context-aware completion dispatcher including mutable `-F` completion functions.
+pub fn generate_candidates_mut(
+    ctx: &TokenContext<'_>,
+    line: &str,
+    cursor: usize,
+    state: &mut ShellState,
+    jobs: &mut JobTable,
+    path_cache: &mut PathExecCache,
+) -> Vec<Candidate> {
+    if let Some(var_cands) = try_complete_variable(ctx.token, state) {
+        return var_cands;
+    }
+    if ctx.cmd.is_some() {
+        if let Some(prog) = complete_programmable_mut(ctx, line, cursor, state, jobs, path_cache) {
+            return prog;
+        }
+    }
+    generate_candidates_builtin(ctx, state, path_cache)
+}
+
+/// Main read-only context-aware completion dispatcher.
 pub fn generate_candidates(
     ctx: &TokenContext<'_>,
     state: &ShellState,
@@ -167,7 +189,19 @@ pub fn generate_candidates(
     if let Some(var_cands) = try_complete_variable(ctx.token, state) {
         return var_cands;
     }
+    if ctx.cmd.is_some() {
+        if let Some(prog) = complete_programmable_static(ctx, state, path_cache) {
+            return prog;
+        }
+    }
+    generate_candidates_builtin(ctx, state, path_cache)
+}
 
+fn generate_candidates_builtin(
+    ctx: &TokenContext<'_>,
+    state: &ShellState,
+    path_cache: &mut PathExecCache,
+) -> Vec<Candidate> {
     let cwd = current_cwd(state);
     let home = state.get_var_str("HOME");
 

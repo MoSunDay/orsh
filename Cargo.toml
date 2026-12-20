@@ -1,6 +1,6 @@
 [package]
 name = "orsh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Ultra-fast pure Rust shell: Bash-aligned scripting with Zsh interactive experience (themes, fzf, autosuggestions, smart completion)"
 license = "MIT"

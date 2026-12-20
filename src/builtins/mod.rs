@@ -1,13 +1,18 @@
 //! Full POSIX, Bash 5.2, and Zsh-compat builtin command dispatch registry.
 
 pub mod alias_cmd;
+pub mod bind_cmd;
+pub mod complete_cmd;
 pub mod control;
 pub mod core;
+pub mod dirstack;
+pub mod export_cmd;
 pub mod io;
 pub mod job_cmd;
 pub mod misc;
 pub mod read_cmd;
 pub mod test_cmd;
+pub mod ulimit_cmd;
 pub mod vars;
 
 use std::io::Write;
@@ -101,9 +106,9 @@ pub fn run_builtin(
         "false" => ExecFlow::Normal(1),
         "cd" => core::cmd_cd(args, state),
         "pwd" => core::cmd_pwd(args, state),
-        "pushd" => core::cmd_pushd(args, state),
-        "popd" => core::cmd_popd(state),
-        "dirs" => core::cmd_dirs(args, state),
+        "pushd" => dirstack::cmd_pushd(args, state),
+        "popd" => dirstack::cmd_popd(args, state),
+        "dirs" => dirstack::cmd_dirs(args, state),
         "source" | "." => core::cmd_source(args, state, jobs),
         "exec" => core::cmd_exec(args, state),
         "eval" => {
@@ -155,7 +160,7 @@ pub fn run_builtin(
                 ExecFlow::Normal(0)
             }
         }
-        "export" => vars::cmd_export(args, state),
+        "export" => export_cmd::cmd_export(args, state),
         "readonly" => vars::cmd_declare(
             args,
             state,
@@ -172,7 +177,7 @@ pub fn run_builtin(
         "echo" => io::cmd_echo(args, state),
         "printf" => io::cmd_printf(args, state),
         "read" => read_cmd::cmd_read(args, state),
-        "mapfile" | "readarray" => read_cmd::cmd_mapfile(args, state),
+        "mapfile" | "readarray" => read_cmd::cmd_mapfile(args, state, jobs),
         "test" => test_cmd::cmd_test(false, args, state),
         "[" => test_cmd::cmd_test(true, args, state),
         "set" => control::cmd_set(args, state),
@@ -195,10 +200,7 @@ pub fn run_builtin(
         "hash" => misc::cmd_hash(args, state),
         "umask" => misc::cmd_umask(args),
         "getopts" => misc::cmd_getopts(args, state),
-        "ulimit" => {
-            let _ = writeln!(std::io::stdout(), "unlimited");
-            ExecFlow::Normal(0)
-        }
+        "ulimit" => ulimit_cmd::cmd_ulimit(args),
         "times" => {
             let _ = writeln!(std::io::stdout(), "0m0.000s 0m0.000s\n0m0.000s 0m0.000s");
             ExecFlow::Normal(0)
@@ -210,7 +212,7 @@ pub fn run_builtin(
         "jobs" => job_cmd::cmd_jobs(args, jobs),
         "fg" => job_cmd::cmd_fg(args, jobs),
         "bg" => job_cmd::cmd_bg(args, jobs),
-        "wait" => job_cmd::cmd_wait(args, jobs),
+        "wait" => job_cmd::cmd_wait(args, state, jobs),
         "kill" => job_cmd::cmd_kill(args, jobs),
         "disown" => job_cmd::cmd_disown(args, jobs),
         "zle" => job_cmd::cmd_zle(args, state),
@@ -219,8 +221,10 @@ pub fn run_builtin(
         "unsetopt" => job_cmd::cmd_setopt(args, false, state),
         "print" => job_cmd::cmd_print_zsh(args),
         "history" => crate::history::cmd_history(args, state),
-        "fc" | "bind" | "complete" | "compgen" | "zstyle" | "emulate" | "autoload" | "compdef"
-        | "zmodload" => ExecFlow::Normal(0),
+        "complete" => complete_cmd::cmd_complete(args, state),
+        "compgen" => complete_cmd::cmd_compgen(args, state, jobs),
+        "bind" => bind_cmd::cmd_bind(args, state),
+        "fc" | "zstyle" | "emulate" | "autoload" | "compdef" | "zmodload" => ExecFlow::Normal(0),
         _ => return None,
     };
     Some(flow)

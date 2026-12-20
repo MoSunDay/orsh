@@ -357,3 +357,27 @@ fn live_fzf_filter_respects_fzf_default_opts() {
     );
     assert_eq!(res, FzfResult::Selected(vec!["foobar".into()]));
 }
+
+#[test]
+fn fuzzy_camelcase_and_scroll_window_behavior() {
+    use crate::fzf::fuzzy::filter_and_rank;
+    use crate::fzf::native_ui::{NativeFzfConfig, NativeFzfState};
+    use crate::line_editor::term::KeyEvent;
+
+    let cands = vec!["myfuzzyfinder".to_owned(), "myFuzzyFinder".to_owned()];
+    let r = filter_and_rank(&cands, "mff", false);
+    assert_eq!(cands[r[0].index], "myFuzzyFinder");
+
+    let many: Vec<String> = (0..25).map(|i| format!("item_{i:02}")).collect();
+    let cfg = NativeFzfConfig::default();
+    let mut st = NativeFzfState::new(&many, &cfg);
+    for _ in 0..8 {
+        st.apply_key(KeyEvent::Ctrl('n'), &many, &cfg, 5);
+    }
+    assert_eq!(st.selected, 8);
+    assert!(st.scroll >= 4 && st.selected < st.scroll + 5);
+    st.apply_key(KeyEvent::Char('a'), &many, &cfg, 5);
+    st.apply_key(KeyEvent::Home, &many, &cfg, 5);
+    st.apply_key(KeyEvent::Delete, &many, &cfg, 5);
+    assert!(st.query.is_empty());
+}

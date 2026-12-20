@@ -8,6 +8,8 @@ pub mod git;
 pub mod git_index;
 pub mod gitignore;
 pub mod themes;
+pub mod themes_extra;
+pub mod zsh_theme_loader;
 
 #[cfg(test)]
 mod tests;

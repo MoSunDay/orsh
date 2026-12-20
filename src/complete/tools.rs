@@ -10,13 +10,19 @@ use crate::complete::providers::{filter_and_rank, Candidate, CandidateKind};
 use crate::fzf::shell_quote;
 
 pub const BUILTIN_NAMES: &[&str] = &[
+    ".",
+    ":",
+    "[",
     "alias",
     "bg",
+    "bind",
     "bindkey",
     "break",
     "builtin",
     "cd",
     "command",
+    "compgen",
+    "complete",
     "continue",
     "declare",
     "dirs",

@@ -1,19 +1,20 @@
 //! Compact, low-memory `.zsh_history` store with incremental append, deduplication,
 //! prefix search, and sub-millisecond autosuggestions.
 
+pub mod builtin;
 pub mod suggest;
 pub mod zsh_fmt;
 
 #[cfg(test)]
 mod tests;
 
+pub use builtin::{cmd_history, HistControl, HistoryNav};
+
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::exec::ExecFlow;
 use crate::state::ShellState;
 
 /// Compact index handle into `History::arena`.
@@ -51,6 +52,7 @@ impl Default for HistoryConfig {
 pub struct History {
     arena: String,
     entries: Vec<HistoryEntry>,
+    saved_len: usize,
     pub path: Option<PathBuf>,
     pub config: HistoryConfig,
 }
@@ -66,6 +68,7 @@ impl History {
         Self {
             arena: String::new(),
             entries: Vec::new(),
+            saved_len: 0,
             path: None,
             config: HistoryConfig::default(),
         }
@@ -117,6 +120,7 @@ impl History {
             let drop_count = self.entries.len() - self.config.max_entries;
             self.entries.drain(0..drop_count);
         }
+        self.saved_len = self.entries.len();
     }
 
     /// Reads and parses `path` if it exists; silently starts empty if missing.
@@ -169,17 +173,65 @@ impl History {
             .unwrap_or(0)
     }
 
-    /// Pushes a command into memory (respecting `ignore_space` and `ignore_dups`)
+    /// Pushes a command into memory (respecting `self.config` flags)
     /// and optionally incrementally appends it to `self.path`.
     pub fn push(&mut self, cmd: &str, timestamp: u64, elapsed: u32) -> bool {
+        self.push_inner(
+            cmd,
+            timestamp,
+            elapsed,
+            HistControl {
+                ignore_space: self.config.ignore_space,
+                ignore_dups: self.config.ignore_dups,
+                erase_dups: false,
+            },
+        )
+    }
+
+    /// Pushes a command honoring Bash `$HISTCONTROL` (`ignorespace`, `ignoredups`, `ignoreboth`, `erasedups`).
+    pub fn push_with_control(
+        &mut self,
+        cmd: &str,
+        timestamp: u64,
+        elapsed: u32,
+        histcontrol: Option<&str>,
+    ) -> bool {
+        let ctrl = if histcontrol.is_some() {
+            HistControl::parse(histcontrol)
+        } else {
+            HistControl {
+                ignore_space: self.config.ignore_space,
+                ignore_dups: self.config.ignore_dups,
+                erase_dups: false,
+            }
+        };
+        self.push_inner(cmd, timestamp, elapsed, ctrl)
+    }
+
+    fn push_inner(&mut self, cmd: &str, timestamp: u64, elapsed: u32, ctrl: HistControl) -> bool {
         let trimmed_end = cmd.trim_end_matches(['\r', '\n']);
         if trimmed_end.trim().is_empty() {
             return false;
         }
-        if self.config.ignore_space && trimmed_end.starts_with(' ') {
+        if ctrl.ignore_space && trimmed_end.starts_with(' ') {
             return false;
         }
-        if self.config.ignore_dups {
+        if ctrl.erase_dups {
+            let arena = &self.arena;
+            let mut removed_before_saved = 0usize;
+            let saved = self.saved_len;
+            let mut idx = 0usize;
+            self.entries.retain(|e| {
+                let s = e.start as usize;
+                let keep = arena.get(s..s + e.len as usize) != Some(trimmed_end);
+                if !keep && idx < saved {
+                    removed_before_saved += 1;
+                }
+                idx += 1;
+                keep
+            });
+            self.saved_len = self.saved_len.saturating_sub(removed_before_saved);
+        } else if ctrl.ignore_dups {
             if let Some(last) = self.entries.last().and_then(|e| {
                 let s = e.start as usize;
                 self.arena.get(s..s + e.len as usize)
@@ -207,51 +259,54 @@ impl History {
         });
         if self.entries.len() > self.config.max_entries {
             self.entries.remove(0);
+            self.saved_len = self.saved_len.saturating_sub(1);
         }
         if self.config.inc_append {
             if let Some(p) = self.path.clone() {
-                let _ = self.append_record_to_file(&p, trimmed_end, ts, elapsed);
+                if self
+                    .append_record_to_file(&p, trimmed_end, ts, elapsed)
+                    .is_ok()
+                {
+                    self.saved_len = self.entries.len();
+                }
             }
         }
         true
     }
 
-    /// Appends a single extended-format record to `path` with `O_APPEND`.
-    pub fn append_record_to_file(
-        &self,
-        path: &Path,
-        cmd: &str,
-        timestamp: u64,
-        elapsed: u32,
-    ) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-        let encoded = zsh_fmt::format_extended_record(cmd, timestamp, elapsed);
-        f.write_all(&encoded)
+    /// Clears all in-memory history entries (`history -c`).
+    pub fn clear(&mut self) {
+        self.arena.clear();
+        self.entries.clear();
+        self.saved_len = 0;
     }
 
-    /// Rewrites the entire history store to `path` in Zsh extended format.
-    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+    /// Deletes a single 0-based history entry (`history -d`).
+    pub fn delete_entry(&mut self, idx: usize) -> bool {
+        if idx >= self.entries.len() {
+            return false;
         }
-        let mut out = Vec::with_capacity(self.arena.len() + self.entries.len() * 18);
-        for e in &self.entries {
-            let s = e.start as usize;
-            let cmd = &self.arena[s..s + e.len as usize];
-            out.extend_from_slice(&zsh_fmt::format_extended_record(
-                cmd,
-                e.timestamp,
-                e.elapsed,
-            ));
+        self.entries.remove(idx);
+        if idx < self.saved_len {
+            self.saved_len = self.saved_len.saturating_sub(1);
         }
-        fs::write(path, out)
+        true
+    }
+
+    /// Deletes an inclusive 0-based entry range (`history -d start-end`).
+    pub fn delete_range(&mut self, start: usize, end: usize) -> bool {
+        if start > end || end >= self.entries.len() {
+            return false;
+        }
+        let count_before_saved = (start..=end).filter(|&i| i < self.saved_len).count();
+        self.entries.drain(start..=end);
+        self.saved_len = self.saved_len.saturating_sub(count_before_saved);
+        true
+    }
+
+    /// Marks all current entries as saved (used after `history -w`).
+    pub fn mark_saved(&mut self) {
+        self.saved_len = self.entries.len();
     }
 
     /// Searches backward from `before_idx` (exclusive; `None` starts from newest)
@@ -307,73 +362,4 @@ impl History {
     pub fn suggest(&self, prefix: &str) -> Option<&str> {
         suggest::suggest_from_history(self, prefix)
     }
-}
-
-/// Interactive Up/Down prefix-search cursor state for `LineEditor`.
-#[derive(Debug, Default, Clone)]
-pub struct HistoryNav {
-    prefix: String,
-    saved_line: String,
-    cursor_idx: Option<usize>,
-}
-
-impl HistoryNav {
-    pub fn reset(&mut self) {
-        self.prefix.clear();
-        self.saved_line.clear();
-        self.cursor_idx = None;
-    }
-
-    /// Moves one step older matching `current_line`'s prefix.
-    pub fn prev(&mut self, history: &History, current_line: &str) -> Option<String> {
-        if self.cursor_idx.is_none() {
-            self.prefix = current_line.to_owned();
-            self.saved_line = current_line.to_owned();
-        }
-        let mut probe = self.cursor_idx;
-        while let Some((idx, cmd)) = history.search_prefix_prev(&self.prefix, probe) {
-            self.cursor_idx = Some(idx);
-            if cmd != current_line {
-                return Some(cmd.to_owned());
-            }
-            probe = Some(idx);
-        }
-        None
-    }
-
-    /// Moves one step newer matching the active prefix, restoring the original line at the bottom.
-    pub fn next(&mut self, history: &History) -> Option<String> {
-        let cur = self.cursor_idx?;
-        if let Some((idx, cmd)) = history.search_prefix_next(&self.prefix, cur) {
-            self.cursor_idx = Some(idx);
-            return Some(cmd.to_owned());
-        }
-        self.cursor_idx = None;
-        Some(self.saved_line.clone())
-    }
-}
-
-/// Builtin `history [N]` implementation reading `$HISTFILE` / `~/.zsh_history`.
-pub fn cmd_history(args: &[String], state: &ShellState) -> ExecFlow {
-    let mut hist = History::new();
-    let path = History::default_path(state);
-    let _ = hist.load_from_file(&path);
-
-    let count: usize = args
-        .iter()
-        .find_map(|a| {
-            let trimmed = a.trim_start_matches('-');
-            trimmed.parse::<usize>().ok()
-        })
-        .unwrap_or(hist.len());
-
-    let total = hist.len();
-    let start = total.saturating_sub(count);
-    let mut out = std::io::stdout().lock();
-    for idx in start..total {
-        if let Some(cmd) = hist.get(idx) {
-            let _ = writeln!(out, "{:>5}  {}", idx + 1, cmd);
-        }
-    }
-    ExecFlow::Normal(0)
 }

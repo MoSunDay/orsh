@@ -3,6 +3,7 @@
 pub mod assign;
 pub mod compound;
 pub mod cond_eval;
+pub mod coproc;
 pub mod fast_arith;
 pub mod fast_arith_parse;
 pub mod fast_loop;
@@ -20,7 +21,7 @@ use crate::exec::compound::eval_compound;
 use crate::exec::pipeline::{eval_pipeline, summarize_command};
 use crate::exec::simple::eval_simple;
 use crate::jobs::{JobStatus, JobTable};
-use crate::parser::parse_str_with_aliases;
+use crate::parser::{parse_str_eof, parse_str_with_aliases_eof};
 use crate::state::ShellState;
 use crate::sys::proc::{exit_raw, fork_process, get_pid, set_pgid, ForkResult};
 use crate::sys::signal::{peek_sigint, reset_child_signals, signal_name, take_pending_signal_mask};
@@ -63,9 +64,9 @@ pub fn eval_str(src: &str, state: &mut ShellState, jobs: &mut JobTable) -> i32 {
 /// Parses and executes a shell command string, preserving `Return`/`Break`/`Continue`/`Exit` flow.
 pub fn eval_str_flow(src: &str, state: &mut ShellState, jobs: &mut JobTable) -> ExecFlow {
     let parsed = if state.options.expand_aliases {
-        parse_str_with_aliases(src, &state.aliases)
+        parse_str_with_aliases_eof(src, &state.aliases)
     } else {
-        crate::parser::parse_str(src)
+        parse_str_eof(src)
     };
     match parsed {
         Ok(prog) => eval_program(&prog, state, jobs),
@@ -191,14 +192,25 @@ pub(crate) fn eval_command(
 fn launch_background(list: &AndOrList, state: &mut ShellState, jobs: &mut JobTable) -> i32 {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
+    let devnull_stdin = !state.options.monitor && state.stdin_redir_depth == 0;
     match fork_process() {
         Ok(ForkResult::Child) => {
             let pid = get_pid();
             let _ = set_pgid(pid, pid);
             reset_child_signals();
+            state.close_saved_redir_fds();
             state.in_subshell = true;
             state.options.interactive = false;
             state.options.monitor = false;
+            if devnull_stdin {
+                if let Ok(fd) = crate::sys::fd::open_file("/dev/null", libc::O_RDONLY, 0) {
+                    let _ = crate::sys::fd::dup2_fd(fd, 0);
+                    crate::sys::fd::close_fd(fd);
+                }
+            }
+            if can_tail_exec_list(list, state) {
+                state.exec_in_place = true;
+            }
             let code = eval_and_or(list, state, jobs, false).0.code();
             let _ = std::io::stdout().flush();
             let _ = std::io::stderr().flush();
@@ -224,6 +236,15 @@ fn launch_background(list: &AndOrList, state: &mut ShellState, jobs: &mut JobTab
             1
         }
     }
+}
+
+pub(crate) fn can_tail_exec_list(list: &AndOrList, state: &ShellState) -> bool {
+    list.rest.is_empty()
+        && !list.first.negated
+        && !list.first.timed
+        && list.first.segments.len() == 1
+        && matches!(list.first.segments[0].command, Command::Simple(_))
+        && !state.traps.contains_key("EXIT")
 }
 
 /// Runs any queued signal traps observed by the atomic signal handler.

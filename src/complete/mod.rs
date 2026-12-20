@@ -1,9 +1,11 @@
 //! Smart context-aware Tab completion engine coordinating `PathExecCache`,
 //! context providers, longest-common-prefix expansion, and interactive grid menus.
 
+pub mod compgen;
 pub mod git_comp;
 pub mod menu;
 pub mod path_cache;
+pub mod progcomp;
 pub mod providers;
 pub mod tools;
 
@@ -14,7 +16,10 @@ mod tests_extra;
 
 use crate::complete::menu::{longest_common_prefix, CompletionMenu, MenuNavOutcome};
 use crate::complete::path_cache::PathExecCache;
-use crate::complete::providers::{generate_candidates, parse_token_context, Candidate};
+use crate::complete::providers::{
+    generate_candidates, generate_candidates_mut, parse_token_context, Candidate,
+};
+use crate::jobs::JobTable;
 use crate::line_editor::buffer::EditBuffer;
 use crate::line_editor::term::KeyEvent;
 use crate::line_editor::MenuAction;
@@ -50,10 +55,20 @@ impl CompletionEngine {
         (ctx.replace_start, ctx.replace_end, cands)
     }
 
-    /// Handles `Tab` / `Shift+Tab` on `buf`:
-    /// - 0 matches -> no-op
-    /// - 1 match -> directly inserts completion (+ space unless directory)
-    /// - >1 matches -> inserts LCP if longer than token, otherwise opens interactive grid menu
+    /// Generates candidates for `(line, cursor)` supporting `-F` completion functions.
+    pub fn complete_at_mut(
+        &mut self,
+        line: &str,
+        cursor: usize,
+        state: &mut ShellState,
+        jobs: &mut JobTable,
+    ) -> (usize, usize, Vec<Candidate>) {
+        let ctx = parse_token_context(line, cursor);
+        let cands = generate_candidates_mut(&ctx, line, cursor, state, jobs, &mut self.path_cache);
+        (ctx.replace_start, ctx.replace_end, cands)
+    }
+
+    /// Handles `Tab` / `Shift+Tab` on `buf` (read-only state, static programmable specs + builtins).
     pub fn on_tab(
         &mut self,
         buf: &mut EditBuffer,
@@ -64,6 +79,35 @@ impl CompletionEngine {
         let line = buf.text().to_owned();
         let cursor = buf.cursor();
         let (start, end, cands) = self.complete_at(&line, cursor, state);
+        self.apply_tab_candidates(buf, &line, start, end, cands, reverse, term_cols)
+    }
+
+    /// Handles `Tab` / `Shift+Tab` with full mutable state (enabling `complete -F` functions).
+    pub fn on_tab_mut(
+        &mut self,
+        buf: &mut EditBuffer,
+        reverse: bool,
+        state: &mut ShellState,
+        jobs: &mut JobTable,
+        term_cols: usize,
+    ) -> MenuAction {
+        let line = buf.text().to_owned();
+        let cursor = buf.cursor();
+        let (start, end, cands) = self.complete_at_mut(&line, cursor, state, jobs);
+        self.apply_tab_candidates(buf, &line, start, end, cands, reverse, term_cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tab_candidates(
+        &mut self,
+        buf: &mut EditBuffer,
+        line: &str,
+        start: usize,
+        end: usize,
+        cands: Vec<Candidate>,
+        reverse: bool,
+        term_cols: usize,
+    ) -> MenuAction {
         if cands.is_empty() {
             self.menu.clear();
             return MenuAction::default();

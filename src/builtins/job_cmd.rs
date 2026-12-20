@@ -95,12 +95,61 @@ pub fn cmd_bg(args: &[String], jobs: &mut JobTable) -> ExecFlow {
     }
 }
 
-pub fn cmd_wait(args: &[String], jobs: &mut JobTable) -> ExecFlow {
-    if args.is_empty() {
+pub fn cmd_wait(args: &[String], state: &mut ShellState, jobs: &mut JobTable) -> ExecFlow {
+    let mut wait_any = false;
+    let mut pid_var: Option<String> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = &args[idx];
+        if a == "--" {
+            idx += 1;
+            break;
+        }
+        if a == "-n" || a == "-f" {
+            if a == "-n" {
+                wait_any = true;
+            }
+            idx += 1;
+        } else if a == "-p" {
+            pid_var = args.get(idx + 1).cloned();
+            idx += 2;
+        } else if a.starts_with("-n") && a.len() > 2 {
+            wait_any = true;
+            if a.contains('p') {
+                pid_var = args.get(idx + 1).cloned();
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let targets = &args[idx..];
+    if wait_any {
+        return match jobs.wait_any_single(targets) {
+            Some((pid, code)) => {
+                if let Some(ref v) = pid_var {
+                    let _ = state.set_var(v, pid.to_string());
+                }
+                ExecFlow::Normal(code)
+            }
+            None => {
+                if let Some(ref v) = pid_var {
+                    let _ = state.scopes.unset_var(v);
+                }
+                ExecFlow::Normal(127)
+            }
+        };
+    }
+    if targets.is_empty() {
         return ExecFlow::Normal(jobs.wait_pid_or_job(None));
     }
     let mut code = 0;
-    for a in args {
+    for a in targets {
+        if let Some(ref v) = pid_var {
+            let _ = state.set_var(v, a.clone());
+        }
         code = jobs.wait_pid_or_job(Some(a));
     }
     ExecFlow::Normal(code)

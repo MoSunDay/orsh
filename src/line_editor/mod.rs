@@ -48,16 +48,21 @@ pub trait EditorDelegate {
         let _ = (buf, state);
         None
     }
-    fn history_up(&mut self, current: &str, prefix: &str) -> Option<String> {
-        let _ = (current, prefix);
+    fn history_up(&mut self, current: &str, prefix: &str, state: &ShellState) -> Option<String> {
+        let _ = (current, prefix, state);
         None
     }
-    fn history_down(&mut self, prefix: &str) -> Option<String> {
-        let _ = prefix;
+    fn history_down(&mut self, prefix: &str, state: &ShellState) -> Option<String> {
+        let _ = (prefix, state);
         None
     }
     fn history_reset(&mut self) {}
-    fn on_tab(&mut self, buf: &mut EditBuffer, reverse: bool, state: &ShellState) -> MenuAction {
+    fn on_tab(
+        &mut self,
+        buf: &mut EditBuffer,
+        reverse: bool,
+        state: &mut ShellState,
+    ) -> MenuAction {
         let _ = (buf, reverse, state);
         MenuAction::default()
     }
@@ -326,13 +331,13 @@ pub fn read_line_interactive(
                     history_prefix = buf.text().to_owned();
                     history_browsing = true;
                 }
-                if let Some(entry) = delegate.history_up(buf.text(), &history_prefix) {
+                if let Some(entry) = delegate.history_up(buf.text(), &history_prefix, state) {
                     buf.set_text(entry);
                 }
             }
             KeyEvent::Down | KeyEvent::Ctrl('n') => {
                 if history_browsing {
-                    if let Some(entry) = delegate.history_down(&history_prefix) {
+                    if let Some(entry) = delegate.history_down(&history_prefix, state) {
                         buf.set_text(entry);
                     } else {
                         buf.set_text(history_prefix.clone());

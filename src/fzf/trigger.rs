@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::fzf::native_ui::NativeFzfConfig;
 use crate::fzf::widgets::collect_fs_candidates;
-use crate::fzf::{run_fzf_stdin, shell_quote, FzfResult};
+use crate::fzf::{run_fzf_picker, shell_quote, FzfResult};
 use crate::line_editor::buffer::EditBuffer;
 use crate::state::ShellState;
 
@@ -274,7 +275,13 @@ pub fn run_trigger_completion(buf: &mut EditBuffer, state: &ShellState) -> bool 
     if candidates.is_empty() {
         return true;
     }
-    let payload = candidates.join("\n");
+    let cfg = NativeFzfConfig {
+        prompt: "**> ".to_owned(),
+        initial_query: query.clone(),
+        multi,
+        max_height: 12,
+        preserve_order_tiebreak: false,
+    };
     let mut extra = vec!["--height=40%".to_owned(), "--layout=reverse".to_owned()];
     if multi {
         extra.push("-m".to_owned());
@@ -285,9 +292,10 @@ pub fn run_trigger_completion(buf: &mut EditBuffer, state: &ShellState) -> bool 
         extra.push(format!("--query={query}"));
     }
 
-    if let FzfResult::Selected(items) = run_fzf_stdin(
+    if let FzfResult::Selected(items) = run_fzf_picker(
         state,
-        payload.as_bytes(),
+        &candidates,
+        &cfg,
         Some("FZF_COMPLETION_OPTS"),
         &extra,
         false,

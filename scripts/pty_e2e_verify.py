@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-functional (0 class) real-PTY E2E test suite verifying 10 interactive orsh scenarios."""
+"""Pure-functional (0 class) real-PTY E2E test suite verifying 14 interactive orsh scenarios."""
 
 import argparse
 import fcntl
@@ -239,7 +239,6 @@ def run_all_scenarios(orsh_bin):
             read_until(fd2, has_prompt, 3.0)
             drain_pty(fd2)
             os.write(fd2, b"\x12")
-            # Wait for fzf UI (answering ESC[6n] CPR automatically inside read_until)
             read_until(fd2, lambda b: b"/" in b or b">" in b, 3.0)
             os.write(fd2, b"CTRLR_MAGIC_888")
             read_until(fd2, lambda b: b"1/" in b, 3.0)
@@ -251,6 +250,82 @@ def run_all_scenarios(orsh_bin):
             record(6, "原生内置 Ctrl+R 唤起 fzf 模糊历史检索（--norc 开箱可用）", fzf_ok, "selected & ran magic cmd" if fzf_ok else strip_ansi(b6a + b6b)[-200:])
         finally:
             close_pty(pid2, fd2)
+
+        # Scenario 11: Native pure-Rust zero-fork Ctrl+R TUI (ORSH_FZF_MODE=native, minimal PATH)
+        pid11, fd11 = spawn_pty(
+            [orsh_bin, "-i", "--norc"],
+            env_overrides={"HISTFILE": histfile, "ORSH_FZF_MODE": "native", "PATH": "/usr/bin:/bin"},
+            cwd=work_dir,
+        )
+        try:
+            read_until(fd11, has_prompt, 3.0)
+            drain_pty(fd11)
+            os.write(fd11, b"\x12")
+            b11p, ok11p = read_until(fd11, lambda b: b"HIST>" in b, 3.0)
+            os.write(fd11, b"CTRLR_MAGIC_888")
+            read_until(fd11, lambda b: b"1/" in b, 3.0)
+            os.write(fd11, b"\r")
+            b11a, ok11a = read_until(fd11, lambda b: b"ORSH_FZF_CTRLR_MAGIC_888" in b, 3.0)
+            os.write(fd11, b"\r")
+            b11b, ok11b = read_until(fd11, lambda b: "\nORSH_FZF_CTRLR_MAGIC_888" in strip_ansi(b), 3.0)
+            ok11 = ok11p and ok11a and ok11b
+            record(11, "纯 Rust 零 fork 原生 Ctrl+R TUI (ORSH_FZF_MODE=native)", ok11, "HIST> TUI zero-fork OK" if ok11 else strip_ansi(b11p + b11a + b11b)[-180:])
+        finally:
+            close_pty(pid11, fd11)
+
+        # Scenario 12: External fzf fallback mode (ORSH_FZF_MODE=external + CPR response)
+        pid12, fd12 = spawn_pty(
+            [orsh_bin, "-i", "--norc"],
+            env_overrides={"HISTFILE": histfile, "ORSH_FZF_MODE": "external"},
+            cwd=work_dir,
+        )
+        try:
+            read_until(fd12, has_prompt, 3.0)
+            drain_pty(fd12)
+            os.write(fd12, b"\x12")
+            read_until(fd12, lambda b: b"/" in b or b">" in b, 3.0)
+            os.write(fd12, b"CTRLR_MAGIC_888")
+            read_until(fd12, lambda b: b"1/" in b, 3.0)
+            os.write(fd12, b"\r")
+            b12a, ok12a = read_until(fd12, lambda b: b"ORSH_FZF_CTRLR_MAGIC_888" in b, 3.0)
+            os.write(fd12, b"\r")
+            b12b, ok12b = read_until(fd12, lambda b: "\nORSH_FZF_CTRLR_MAGIC_888" in strip_ansi(b), 3.0)
+            ok12 = ok12a and ok12b
+            record(12, "外部 fzf 回退模式 (ORSH_FZF_MODE=external)", ok12, "external fzf fallback OK" if ok12 else strip_ansi(b12a + b12b)[-180:])
+        finally:
+            close_pty(pid12, fd12)
+
+        # Scenarios 13 & 14: Live theme/PS1 hot-switch + PROMPT_COMMAND + Programmable complete -W/-F
+        pid13, fd13 = spawn_pty([orsh_bin, "-i", "--norc"], env_overrides={"HISTFILE": histfile}, cwd=work_dir)
+        try:
+            read_until(fd13, has_prompt, 3.0)
+            drain_pty(fd13)
+            # 13: PROMPT_COMMAND + gentoo -> unset ZSH_THEME; PS1 -> avit
+            os.write(fd13, b"PC_CNT=0; PROMPT_COMMAND='PC_CNT=$((PC_CNT+1))'; ZSH_THEME=gentoo; echo T13_G\r")
+            b13a, ok13a = read_until(fd13, lambda b: b"T13_G\r\n" in b and b"@" in b.split(b"T13_G\r\n", 1)[1], 3.0)
+            drain_pty(fd13)
+            os.write(fd13, b"echo PC=$PC_CNT; unset ZSH_THEME; PS1='HOTPS1:\\W\\$ '\r")
+            b13b, ok13b = read_until(fd13, lambda b: b"HOTPS1:work$ " in b, 3.0)
+            drain_pty(fd13)
+            os.write(fd13, b"ZSH_THEME=avit\r")
+            b13c, ok13c = read_until(fd13, lambda b: "\u25b6".encode() in b, 3.0)
+            p13 = strip_ansi(b13a + b13b + b13c)
+            ok13 = ok13a and ok13b and ok13c and ("PC=1" in p13 or "PC=2" in p13)
+            record(13, "ZSH_THEME/PS1 实时热切换与 PROMPT_COMMAND 执行", ok13, "gentoo -> PS1 -> avit + PROMPT_COMMAND OK" if ok13 else p13[-200:])
+
+            # 14: Programmable complete -W & complete -F Tab completion
+            drain_pty(fd13)
+            os.write(fd13, b"complete -W 'alpha beta gamma' mycmd; _f14() { COMPREPLY=( $(compgen -W 'deploy describe' -- \"$2\") ); }; complete -F _f14 ops14; echo READY_14\r")
+            read_until(fd13, lambda b: b"READY_14\r\n" in b and "\u25b6".encode() in b.split(b"READY_14\r\n", 1)[1], 3.0)
+            drain_pty(fd13)
+            os.write(fd13, b"mycmd al\t")
+            b14a, ok14a = read_until(fd13, lambda b: b"alpha " in b, 3.0)
+            os.write(fd13, b"\x15ops14 de\t")
+            b14b, ok14b = read_until(fd13, lambda b: b"deploy" in b and b"describe" in b, 3.0)
+            ok14 = ok14a and ok14b
+            record(14, "可编程 Bash 补全 complete -W / -F 实时 Tab 补全与菜单", ok14, "-W & -F COMPREPLY Tab OK" if ok14 else strip_ansi(b14a + b14b)[-200:])
+        finally:
+            close_pty(pid13, fd13)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

@@ -129,6 +129,7 @@ fn run_command_subst(state: &mut ShellState, cmd: &str) -> Result<String, String
     match fork_process() {
         Ok(ForkResult::Child) => {
             reset_child_signals();
+            state.close_saved_redir_fds();
             close_fd(r);
             let _ = dup2_fd(w, 1);
             close_fd(w);
@@ -177,6 +178,7 @@ fn run_process_subst(
     match fork_process() {
         Ok(ForkResult::Child) => {
             reset_child_signals();
+            state.close_saved_redir_fds();
             if is_input {
                 close_fd(r);
                 let _ = dup2_fd(w, 1);
@@ -198,7 +200,7 @@ fn run_process_subst(
             let _ = std::io::stdout().flush();
             exit_raw(code);
         }
-        Ok(ForkResult::Parent(_pid)) => {
+        Ok(ForkResult::Parent(pid)) => {
             let parent_fd = if is_input {
                 close_fd(w);
                 r
@@ -207,6 +209,21 @@ fn run_process_subst(
                 w
             };
             let _ = clear_cloexec(parent_fd);
+            state.last_bg_pid = Some(pid);
+            state.procsub_pids.push(pid);
+            if state.procsub_pids.len() > 32 {
+                let keep_from = state.procsub_pids.len() - 16;
+                let mut still_running = Vec::new();
+                for &old_pid in &state.procsub_pids[..keep_from] {
+                    let mut st: libc::c_int = 0;
+                    let rc = unsafe { libc::waitpid(old_pid, &mut st, libc::WNOHANG) };
+                    if rc == 0 {
+                        still_running.push(old_pid);
+                    }
+                }
+                still_running.extend_from_slice(&state.procsub_pids[keep_from..]);
+                state.procsub_pids = still_running;
+            }
             Ok((format!("/dev/fd/{parent_fd}"), parent_fd))
         }
         Err(e) => {

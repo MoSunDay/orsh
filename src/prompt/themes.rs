@@ -1,11 +1,15 @@
 //! Built-in zero-fork Oh-My-Zsh themes (`ys`, `robbyrussell`, `agnoster`, `af-magic`,
-//! `bira`, `eastwood`, `clean`) plus dynamic `.zsh-theme` fallback loader.
+//! `bira`, `eastwood`, `clean`, `avit`, `dst`, `rkj-repos`, `gentoo`, `simple`, `minimal`)
+//! plus dynamic multi-line `.zsh-theme` loader.
 
-use std::fs;
 use std::path::Path;
 
-use crate::prompt::escape::{render_zsh_prompt, PromptContext};
-use crate::prompt::git::{VcsInfo, VcsKind};
+use crate::prompt::escape::PromptContext;
+use crate::prompt::git::VcsKind;
+use crate::prompt::themes_extra::{
+    render_avit, render_dst, render_gentoo, render_minimal, render_rkj_repos, render_simple,
+};
+pub use crate::prompt::zsh_theme_loader::try_load_zsh_theme;
 
 /// Rendered `(PROMPT, RPROMPT)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,12 @@ pub fn render_theme(name: &str, ctx: &PromptContext, zsh_dir: Option<&Path>) -> 
             left: render_clean(ctx),
             right: String::new(),
         },
+        "avit" => render_avit(ctx),
+        "dst" => render_dst(ctx),
+        "rkj-repos" => render_rkj_repos(ctx),
+        "gentoo" => render_gentoo(ctx),
+        "simple" => render_simple(ctx),
+        "minimal" => render_minimal(ctx),
         other => {
             if let Some(loaded) = try_load_zsh_theme(other, ctx, zsh_dir) {
                 return loaded;
@@ -255,103 +265,4 @@ pub fn render_clean(ctx: &PromptContext) -> String {
     }
     out.push_str(" > ");
     out
-}
-
-/// Dynamically parses an external `~/.oh-my-zsh/themes/<name>.zsh-theme` file,
-/// extracting `PROMPT`/`PS1`, `RPROMPT`, and `ZSH_THEME_GIT_PROMPT_*` settings.
-pub fn try_load_zsh_theme(
-    name: &str,
-    ctx: &PromptContext,
-    zsh_dir: Option<&Path>,
-) -> Option<RenderedPrompt> {
-    let base = zsh_dir?;
-    let candidates = [
-        base.join("custom/themes").join(format!("{name}.zsh-theme")),
-        base.join("themes").join(format!("{name}.zsh-theme")),
-    ];
-    let path = candidates.into_iter().find(|p| p.is_file())?;
-    let content = fs::read_to_string(path).ok()?;
-
-    let mut prompt_tpl = None::<String>;
-    let mut rprompt_tpl = None::<String>;
-    let mut git_prefix = "(".to_owned();
-    let mut git_suffix = ")".to_owned();
-    let mut git_dirty = "*".to_owned();
-    let mut git_clean = String::new();
-
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(v) =
-            extract_assignment(line, "PROMPT").or_else(|| extract_assignment(line, "PS1"))
-        {
-            prompt_tpl = Some(v);
-        } else if let Some(v) =
-            extract_assignment(line, "RPROMPT").or_else(|| extract_assignment(line, "RPS1"))
-        {
-            rprompt_tpl = Some(v);
-        } else if let Some(v) = extract_assignment(line, "ZSH_THEME_GIT_PROMPT_PREFIX") {
-            git_prefix = v;
-        } else if let Some(v) = extract_assignment(line, "ZSH_THEME_GIT_PROMPT_SUFFIX") {
-            git_suffix = v;
-        } else if let Some(v) = extract_assignment(line, "ZSH_THEME_GIT_PROMPT_DIRTY") {
-            git_dirty = v;
-        } else if let Some(v) = extract_assignment(line, "ZSH_THEME_GIT_PROMPT_CLEAN") {
-            git_clean = v;
-        }
-    }
-
-    let tpl = prompt_tpl?;
-    let git_str = format_dynamic_git(
-        ctx.vcs.as_ref(),
-        &git_prefix,
-        &git_suffix,
-        &git_dirty,
-        &git_clean,
-    );
-    let left_raw = tpl
-        .replace("$(git_prompt_info)", &git_str)
-        .replace("${git_info}", &git_str);
-    let right_raw = rprompt_tpl
-        .unwrap_or_default()
-        .replace("$(git_prompt_info)", &git_str);
-
-    Some(RenderedPrompt {
-        left: render_zsh_prompt(&left_raw, ctx),
-        right: render_zsh_prompt(&right_raw, ctx),
-    })
-}
-
-fn format_dynamic_git(
-    vcs: Option<&VcsInfo>,
-    prefix: &str,
-    suffix: &str,
-    dirty_s: &str,
-    clean_s: &str,
-) -> String {
-    let Some(v) = vcs else {
-        return String::new();
-    };
-    let status = if v.hide_dirty {
-        ""
-    } else if v.dirty {
-        dirty_s
-    } else {
-        clean_s
-    };
-    format!("{prefix}{}{status}{suffix}", v.branch)
-}
-
-fn extract_assignment(line: &str, key: &str) -> Option<String> {
-    let rest = line.strip_prefix(key)?.trim_start();
-    let val = rest.strip_prefix('=')?.trim();
-    if val.len() >= 2
-        && ((val.starts_with('\'') && val.ends_with('\''))
-            || (val.starts_with('"') && val.ends_with('"')))
-    {
-        return Some(val[1..val.len() - 1].to_owned());
-    }
-    Some(val.to_owned())
 }

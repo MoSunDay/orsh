@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::ast::{AssignValue, Assignment, Command, SimpleCommand};
 use crate::builtins::run_builtin;
 use crate::exec::assign::apply_assignment;
-use crate::exec::pipeline::{resolve_command_path, spawn_external_command};
+use crate::exec::pipeline::{exec_external_in_place, resolve_command_path, spawn_external_command};
 use crate::exec::redir::apply_redirs;
 use crate::exec::{eval_command, exec_expand_nosplit, exec_expand_words, ExecFlow};
 use crate::jobs::JobTable;
@@ -23,7 +23,11 @@ pub fn eval_simple(
     jobs: &mut JobTable,
     in_cond: bool,
 ) -> ExecFlow {
+    let exec_direct = std::mem::take(&mut state.exec_in_place);
     state.line_no = sc.line;
+    if !sc.words.is_empty() {
+        state.bash_command = sc.words.join(" ");
+    }
     if sc.assigns.is_empty()
         && sc.redirs.is_empty()
         && crate::compat::try_intercept_fast_source(&sc.words, state)
@@ -64,7 +68,7 @@ pub fn eval_simple(
         }
         if !sc.redirs.is_empty() {
             match apply_redirs(&sc.redirs, state, jobs, true) {
-                Ok(saved) => saved.restore(),
+                Ok(saved) => saved.restore(state),
                 Err(e) => {
                     cleanup_fds(proc_fds);
                     let _ = writeln!(std::io::stderr(), "orsh: {e}");
@@ -177,7 +181,12 @@ pub fn eval_simple(
     }
 
     let code = match resolve_command_path(&cmd_name, state) {
-        Ok(path) => spawn_external_command(&path, &words, &temp_env, &sc.redirs, state, jobs),
+        Ok(path) => {
+            if exec_direct && proc_fds.is_empty() {
+                exec_external_in_place(&path, &words, &temp_env, &sc.redirs, state, jobs);
+            }
+            spawn_external_command(&path, &words, &temp_env, &sc.redirs, state, jobs)
+        }
         Err((err_code, msg)) => {
             let _ = writeln!(std::io::stderr(), "{msg}");
             err_code
@@ -207,6 +216,7 @@ fn run_function(
             return ExecFlow::Normal(1);
         }
     };
+    let saved_getopts_off = state.getopts_char_off;
     state.scopes.push_frame();
     for (k, v) in temp_env {
         let _ = state.scopes.set_local(
@@ -217,13 +227,26 @@ fn run_function(
     }
     state.positional_stack.push(args.to_vec());
     state.func_names.push(name.to_owned());
+    state.bash_lineno.push(state.line_no);
+    state.saved_local_opts.push(None);
+    let src_top = state.bash_source.last().cloned().unwrap_or_default();
+    state.bash_source.push(src_top);
 
     let flow = eval_command(body, state, jobs, in_cond);
 
+    state.bash_source.pop();
+    if let Some(Some(prev_opts)) = state.saved_local_opts.pop() {
+        state.options = prev_opts;
+    }
+    state.bash_lineno.pop();
     state.func_names.pop();
     state.positional_stack.pop();
+    let optind_was_local = state.scopes.is_local_in_top_frame("OPTIND");
     state.scopes.pop_frame();
-    saved.restore();
+    if optind_was_local {
+        state.getopts_char_off = saved_getopts_off;
+    }
+    saved.restore(state);
 
     match flow {
         ExecFlow::Return(c) => {
@@ -269,7 +292,7 @@ fn run_builtin_with_env(
     if pushed_env {
         state.scopes.pop_frame();
     }
-    saved.restore();
+    saved.restore(state);
 
     if let ExecFlow::Normal(c) = flow {
         state.last_status = c;
@@ -308,7 +331,7 @@ fn expand_simple_words(
 fn assign_has_cmd_subst(a: &Assignment) -> bool {
     match &a.value {
         AssignValue::Scalar(s) => s.contains("$(") || s.contains('`'),
-        AssignValue::Array(_) => false,
+        AssignValue::Array(_) | AssignValue::Invalid(_) => false,
     }
 }
 

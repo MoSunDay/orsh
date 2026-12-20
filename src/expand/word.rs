@@ -6,7 +6,7 @@ use crate::expand::param::{expand_braced_param, ParamResult};
 use crate::expand::split::{decode_ansi_c, Piece};
 use crate::expand::{expand_word_nosplit, ExpandCallbacks};
 use crate::lexer::subscan::{
-    scan_arith_subst, scan_backtick, scan_balanced_parens, scan_param_brace,
+    scan_backtick, scan_balanced_parens, scan_param_brace, try_scan_arith_subst,
 };
 use crate::state::ShellState;
 
@@ -209,36 +209,36 @@ pub(crate) fn expand_dollar(
         Some(b'"') if !in_dq => expand_double_quoted(word, pos + 1, state, cb, pieces),
         Some(b'(') => {
             if bytes.get(pos + 2) == Some(&b'(') {
-                let end = scan_arith_subst(bytes, pos + 3, 1)
-                    .map(|(e, _)| e)
-                    .map_err(|e| e.to_string())?;
-                let inner_raw = &word[pos + 3..end - 2];
-                let inner_exp = expand_word_nosplit(inner_raw, state, cb)?;
-                let val = eval_arith(&inner_exp, state)?;
-                pieces.push(Piece::Text {
-                    text: val.to_string(),
-                    quoted: in_dq,
-                });
-                Ok(end)
-            } else {
-                let end = scan_balanced_parens(bytes, pos + 1, 1, false)
-                    .map(|(e, _)| e)
-                    .map_err(|e| e.to_string())?;
-                let inner = &word[pos + 2..end - 1];
-                let out = (cb.cmd_subst)(state, inner)?;
-                pieces.push(Piece::Text {
-                    text: out,
-                    quoted: in_dq,
-                });
-                Ok(end)
+                if let Some((end, _)) =
+                    try_scan_arith_subst(bytes, pos + 3, 1).map_err(|e| e.to_string())?
+                {
+                    let inner_raw = &word[pos + 3..end - 2];
+                    let inner_exp = expand_word_nosplit(inner_raw, state, cb)?;
+                    let val = eval_arith(&inner_exp, state)?;
+                    pieces.push(Piece::Text {
+                        text: val.to_string(),
+                        quoted: in_dq,
+                    });
+                    return Ok(end);
+                }
             }
+            let end = scan_balanced_parens(bytes, pos + 1, 1, false)
+                .map(|(e, _)| e)
+                .map_err(|e| e.to_string())?;
+            let inner = &word[pos + 2..end - 1];
+            let out = (cb.cmd_subst)(state, inner)?;
+            pieces.push(Piece::Text {
+                text: out,
+                quoted: in_dq,
+            });
+            Ok(end)
         }
         Some(b'{') => {
-            let end = scan_param_brace(bytes, pos + 1, 1)
+            let end = scan_param_brace(bytes, pos + 1, 1, in_dq)
                 .map(|(e, _)| e)
                 .map_err(|e| e.to_string())?;
             let body = &word[pos + 2..end - 1];
-            let res = expand_braced_param(body, state, cb)?;
+            let res = expand_braced_param(body, in_dq, state, cb)?;
             emit_param_result(res, in_dq, state, pieces);
             Ok(end)
         }
@@ -291,6 +291,9 @@ pub(crate) fn expand_dollar(
 
 fn emit_param_result(res: ParamResult, in_dq: bool, state: &ShellState, pieces: &mut Vec<Piece>) {
     match res {
+        ParamResult::Pieces(ps) => {
+            pieces.extend(ps);
+        }
         ParamResult::Scalar(s) => {
             pieces.push(Piece::Text {
                 text: s,
@@ -336,7 +339,9 @@ pub(crate) fn unescape_backtick(s: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\\' {
             if let Some(n) = chars.next() {
-                if matches!(n, '$' | '`' | '\\') {
+                if n == '\n' {
+                    continue;
+                } else if matches!(n, '$' | '`' | '\\') {
                     out.push(n);
                 } else {
                     out.push('\\');

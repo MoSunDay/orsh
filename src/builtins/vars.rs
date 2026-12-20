@@ -6,51 +6,9 @@ use std::io::Write;
 
 use crate::arith::eval_arith;
 use crate::exec::ExecFlow;
-use crate::expand::split::shell_quote;
 use crate::parser::cmd::split_assignment;
 use crate::state::var::{VarAttrs, VarEntry, VarValue};
 use crate::state::ShellState;
-
-pub fn cmd_export(args: &[String], state: &mut ShellState) -> ExecFlow {
-    let mut unexport = false;
-    let mut print_mode = false;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "-n" => unexport = true,
-            "-p" => print_mode = true,
-            "-f" => {}
-            "--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
-        }
-        idx += 1;
-    }
-    if print_mode || (idx >= args.len() && !unexport) {
-        return print_declared_vars(
-            &args[idx..],
-            VarAttrs::from_bits(VarAttrs::EXPORTED),
-            false,
-            false,
-            state,
-        );
-    }
-    let (add, rem) = if unexport {
-        (VarAttrs::empty(), VarAttrs::from_bits(VarAttrs::EXPORTED))
-    } else {
-        (VarAttrs::from_bits(VarAttrs::EXPORTED), VarAttrs::empty())
-    };
-    let mut status = 0;
-    for raw in &args[idx..] {
-        if let Err(e) = apply_decl_item(raw, add, rem, false, false, true, state) {
-            let _ = writeln!(std::io::stderr(), "orsh: export: {e}");
-            status = 1;
-        }
-    }
-    ExecFlow::Normal(status)
-}
 
 pub fn cmd_declare(
     args: &[String],
@@ -65,6 +23,7 @@ pub fn cmd_declare(
     let mut make_assoc = false;
     let mut print_mode = false;
     let mut func_only = false;
+    let mut func_names_only = false;
     let mut global = force_global;
 
     let mut idx = 0;
@@ -90,7 +49,11 @@ pub fn cmd_declare(
                     'U' => toggle_attr(&mut add, &mut rem, VarAttrs::UNIQUE, is_add),
                     'g' => global = is_add,
                     'p' => print_mode = true,
-                    'f' | 'F' => func_only = true,
+                    'f' => func_only = true,
+                    'F' => {
+                        func_only = true;
+                        func_names_only = true;
+                    }
                     _ => {
                         valid = false;
                         break;
@@ -107,13 +70,13 @@ pub fn cmd_declare(
 
     let targets = &args[idx..];
     if func_only {
-        let mut out = std::io::stdout().lock();
-        for name in state.functions.keys() {
-            if targets.is_empty() || targets.iter().any(|t| t == name) {
-                let _ = writeln!(out, "declare -f {name}");
-            }
-        }
-        return ExecFlow::Normal(0);
+        return crate::builtins::export_cmd::handle_declare_funcs(
+            targets,
+            add.is_exported(),
+            print_mode,
+            func_names_only,
+            state,
+        );
     }
 
     if (print_mode || targets.is_empty()) && !force_local {
@@ -130,6 +93,14 @@ pub fn cmd_declare(
 
     let mut status = 0;
     for raw in targets {
+        if force_local && raw == "-" {
+            if let Some(slot) = state.saved_local_opts.last_mut() {
+                if slot.is_none() {
+                    *slot = Some(state.options.clone());
+                }
+            }
+            continue;
+        }
         if let Err(e) = apply_decl_item(raw, add, rem, make_indexed, make_assoc, use_global, state)
         {
             let _ = writeln!(std::io::stderr(), "orsh: {e}");
@@ -147,7 +118,7 @@ fn toggle_attr(add: &mut VarAttrs, rem: &mut VarAttrs, bit: u16, is_add: bool) {
     }
 }
 
-fn apply_decl_item(
+pub(crate) fn apply_decl_item(
     raw: &str,
     add: VarAttrs,
     rem: VarAttrs,
@@ -157,40 +128,32 @@ fn apply_decl_item(
     state: &mut ShellState,
 ) -> Result<(), String> {
     if let Some((name, _idx, append, rhs)) = split_assignment(raw) {
+        if name == "OPTIND" {
+            state.getopts_char_off = 0;
+        }
+        let existing_int = state
+            .scopes
+            .get(&name)
+            .is_some_and(|e| e.attrs.is_integer());
+        let eff_int = (add.is_integer() || existing_int) && !rem.is_integer();
+
         // Inline array literal: `arr=(a b c)`
         if rhs.starts_with('(') && rhs.ends_with(')') {
             let inner = &rhs[1..rhs.len() - 1];
-            if make_assoc {
-                let mut map = BTreeMap::new();
-                for tok in inner.split_whitespace() {
-                    if let Some(rest) = tok.strip_prefix('[') {
-                        if let Some((k, v)) = rest.split_once("]=") {
-                            map.insert(k.to_owned(), strip_outer_quotes(v));
-                        }
-                    }
-                }
-                return state.scopes.declare_var(
-                    &name,
-                    Some(VarValue::Assoc(map)),
-                    add,
-                    rem,
-                    global,
-                );
-            }
-            let items: Vec<(Option<usize>, String)> = inner
-                .split_whitespace()
-                .map(|w| (None, strip_outer_quotes(w)))
-                .collect();
-            state.scopes.declare_var(&name, None, add, rem, global)?;
-            return state
-                .scopes
-                .set_indexed_array(&name, items, append, add.is_exported());
+            return crate::builtins::export_cmd::apply_decl_array_literal(
+                &name, inner, append, make_assoc, eff_int, add, rem, global, state,
+            );
         }
 
-        let val = if add.is_integer() {
+        let val = if eff_int {
             let n = eval_arith(&rhs, state)?;
             if append {
-                let cur = state.get_int_fast(&name).unwrap_or(0);
+                let old_s = state.get_var_str(&name).unwrap_or_default();
+                let cur = if old_s.is_empty() {
+                    0
+                } else {
+                    eval_arith(&old_s, state)?
+                };
                 VarValue::IntFast(cur.wrapping_add(n))
             } else {
                 VarValue::IntFast(n)
@@ -205,6 +168,9 @@ fn apply_decl_item(
         return state.scopes.declare_var(&name, Some(val), add, rem, global);
     }
 
+    if raw == "OPTIND" {
+        state.getopts_char_off = 0;
+    }
     let init_val = if make_assoc {
         Some(VarValue::Assoc(BTreeMap::new()))
     } else if make_indexed {
@@ -219,17 +185,7 @@ fn apply_decl_item(
     state.scopes.declare_var(raw, init_val, add, rem, global)
 }
 
-fn strip_outer_quotes(s: &str) -> String {
-    if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-    {
-        s[1..s.len() - 1].to_owned()
-    } else {
-        s.to_owned()
-    }
-}
-
-fn print_declared_vars(
+pub(crate) fn print_declared_vars(
     targets: &[String],
     filter: VarAttrs,
     only_indexed: bool,
@@ -259,6 +215,18 @@ fn print_declared_vars(
         if filter.is_readonly() && !entry.attrs.is_readonly() {
             continue;
         }
+        if filter.is_integer() && !entry.attrs.is_integer() {
+            continue;
+        }
+        if filter.is_nameref() && !entry.attrs.is_nameref() {
+            continue;
+        }
+        if filter.has(VarAttrs::LOWERCASE) && !entry.attrs.has(VarAttrs::LOWERCASE) {
+            continue;
+        }
+        if filter.has(VarAttrs::UPPERCASE) && !entry.attrs.has(VarAttrs::UPPERCASE) {
+            continue;
+        }
         if only_indexed && !entry.is_indexed() {
             continue;
         }
@@ -277,7 +245,7 @@ fn print_one_var(out: &mut impl Write, name: &str, entry: &VarEntry) {
             let _ = writeln!(out, "declare -{flags} {name}");
         }
         VarValue::Scalar(s) => {
-            let _ = writeln!(out, "declare -{flags} {name}={}", shell_quote(s));
+            let _ = writeln!(out, "declare -{flags} {name}={}", declare_quote(s));
         }
         VarValue::IntFast(n) => {
             let _ = writeln!(out, "declare -{flags} {name}=\"{n}\"");
@@ -285,18 +253,34 @@ fn print_one_var(out: &mut impl Write, name: &str, entry: &VarEntry) {
         VarValue::Indexed(m) => {
             let parts: Vec<String> = m
                 .iter()
-                .map(|(k, v)| format!("[{k}]={}", shell_quote(v)))
+                .map(|(k, v)| format!("[{k}]={}", declare_quote(v)))
                 .collect();
             let _ = writeln!(out, "declare -{flags} {name}=({})", parts.join(" "));
         }
         VarValue::Assoc(m) => {
             let parts: Vec<String> = m
                 .iter()
-                .map(|(k, v)| format!("[{}]={}", shell_quote(k), shell_quote(v)))
+                .map(|(k, v)| format!("[{}]={}", declare_quote(k), declare_quote(v)))
                 .collect();
             let _ = writeln!(out, "declare -{flags} {name}=({})", parts.join(" "));
         }
     }
+}
+
+pub(crate) fn declare_quote(s: &str) -> String {
+    if s.chars().any(|c| c.is_control()) {
+        return crate::expand::split::shell_quote(s);
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
 }
 
 pub fn cmd_unset(args: &[String], state: &mut ShellState) -> ExecFlow {
@@ -319,6 +303,7 @@ pub fn cmd_unset(args: &[String], state: &mut ShellState) -> ExecFlow {
     for target in &args[idx..] {
         if only_funcs {
             state.functions.remove(target);
+            state.exported_functions.remove(target);
             continue;
         }
         if let Some((name, rest)) = target.split_once('[') {
@@ -336,6 +321,12 @@ pub fn cmd_unset(args: &[String], state: &mut ShellState) -> ExecFlow {
                 continue;
             }
         }
+        if target == "BASH_ARGV0" {
+            state.bash_argv0_unset = true;
+        }
+        if target == "ZSH_THEME" {
+            state.zsh_theme.clear();
+        }
         if let Err(e) = state.scopes.unset_var(target) {
             let _ = writeln!(std::io::stderr(), "orsh: {e}");
             status = 1;
@@ -343,6 +334,7 @@ pub fn cmd_unset(args: &[String], state: &mut ShellState) -> ExecFlow {
         }
         if !only_vars && state.scopes.get(target).is_none() {
             state.functions.remove(target);
+            state.exported_functions.remove(target);
         }
     }
     ExecFlow::Normal(status)

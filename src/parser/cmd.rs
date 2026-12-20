@@ -168,17 +168,36 @@ impl Parser {
                     TokenKind::Word(w) => {
                         let w = w.clone();
                         self.advance();
-                        if let Some((k, v)) = split_keyed_array_item(&w) {
-                            elems.push(ArrayItem::Keyed { key: k, value: v });
+                        if let Some((k, v, item_append)) = split_keyed_array_item(&w) {
+                            elems.push(ArrayItem::Keyed {
+                                key: k,
+                                value: v,
+                                append: item_append,
+                            });
                         } else {
                             elems.push(ArrayItem::Word(w));
                         }
                     }
                     other => {
-                        return Err(ParseError::Syntax {
-                            message: format!("unexpected token in array literal: {other:?}"),
-                            line: self.current_line(),
-                        });
+                        let msg = format!(
+                            "line {}: syntax error near unexpected token `{other:?}'",
+                            self.current_line()
+                        );
+                        while !matches!(
+                            self.peek().kind,
+                            TokenKind::RParen | TokenKind::Newline | TokenKind::Eof
+                        ) {
+                            self.advance();
+                        }
+                        if matches!(self.peek().kind, TokenKind::RParen) {
+                            self.advance();
+                        }
+                        return Ok(Some(Assignment {
+                            name,
+                            index: None,
+                            append,
+                            value: AssignValue::Invalid(msg),
+                        }));
                     }
                 }
             }
@@ -345,7 +364,7 @@ pub fn split_assignment(word: &str) -> Option<(String, Option<String>, bool, Str
     Some((name, index, append, word[rhs_start..].to_owned()))
 }
 
-fn split_keyed_array_item(word: &str) -> Option<(String, String)> {
+fn split_keyed_array_item(word: &str) -> Option<(String, String, bool)> {
     if !word.starts_with('[') {
         return None;
     }
@@ -360,8 +379,14 @@ fn split_keyed_array_item(word: &str) -> Option<(String, String)> {
         }
         i += 1;
     }
-    if depth != 0 || bytes.get(i) != Some(&b'=') {
+    if depth != 0 {
         return None;
     }
-    Some((word[1..i - 1].to_owned(), word[i + 1..].to_owned()))
+    if word[i..].starts_with("+=") {
+        return Some((word[1..i - 1].to_owned(), word[i + 2..].to_owned(), true));
+    }
+    if bytes.get(i) == Some(&b'=') {
+        return Some((word[1..i - 1].to_owned(), word[i + 1..].to_owned(), false));
+    }
+    None
 }

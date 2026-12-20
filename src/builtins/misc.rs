@@ -58,12 +58,13 @@ pub fn cmd_type(args: &[String], state: &mut ShellState) -> ExecFlow {
                     continue;
                 }
             }
-            if state.functions.contains_key(name) {
+            if let Some(body) = state.functions.get(name) {
                 found = true;
                 if only_type {
                     let _ = writeln!(out, "function");
                 } else {
                     let _ = writeln!(out, "{name} is a function");
+                    let _ = writeln!(out, "{}", crate::ast::fmt::format_func_def(name, body));
                 }
                 if !all {
                     continue;

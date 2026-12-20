@@ -15,8 +15,7 @@ use crate::expand::glob::glob_match;
 use crate::jobs::JobTable;
 use crate::state::ShellState;
 use crate::sys::fd::close_fd;
-use crate::sys::proc::{exit_raw, fork_process, waitpid_blocking, ForkResult};
-use crate::sys::signal::{peek_sigint, reset_child_signals};
+use crate::sys::signal::peek_sigint;
 
 pub fn eval_compound(
     body: &CompoundCommand,
@@ -35,7 +34,7 @@ pub fn eval_compound(
     };
 
     let flow = eval_compound_body(body, state, jobs, in_cond);
-    saved.restore();
+    saved.restore(state);
     flow
 }
 
@@ -47,10 +46,9 @@ fn eval_compound_body(
 ) -> ExecFlow {
     match body {
         CompoundCommand::BraceGroup(prog) => eval_program_with_cond(prog, state, jobs, in_cond),
-        CompoundCommand::Subshell(prog) => eval_subshell(prog, state, jobs),
+        CompoundCommand::Subshell(prog) => crate::exec::coproc::eval_subshell(prog, state, jobs),
         CompoundCommand::ArithCmd(expr) => {
-            let res = exec_expand_nosplit(expr, state).and_then(|s| eval_arith(&s, state));
-            let code = match res {
+            let code = match crate::arith::assoc::eval_arith_cmd_expr(expr, state) {
                 Ok(v) => i32::from(v == 0),
                 Err(e) => {
                     let _ = writeln!(std::io::stderr(), "orsh: (( {expr} )): {e}");
@@ -77,8 +75,7 @@ fn eval_compound_body(
             else_branch,
         } => {
             for (cond, then_body) in branches {
-                let cf = eval_program_with_cond(cond, state, jobs, true);
-                match cf {
+                match eval_program_with_cond(cond, state, jobs, true) {
                     ExecFlow::Normal(0) => {
                         return eval_program_with_cond(then_body, state, jobs, in_cond);
                     }
@@ -97,9 +94,7 @@ fn eval_compound_body(
             let items = match words {
                 Some(ws) => match exec_expand_words(ws, state) {
                     Ok((v, fds)) => {
-                        for fd in fds {
-                            close_fd(fd);
-                        }
+                        fds.into_iter().for_each(close_fd);
                         v
                     }
                     Err(e) => {
@@ -165,43 +160,8 @@ fn eval_compound_body(
             eval_while_until(cond, body, true, state, jobs, in_cond)
         }
         CompoundCommand::Case { word, arms } => eval_case(word, arms, state, jobs, in_cond),
-    }
-}
-
-fn eval_subshell(
-    prog: &crate::ast::Program,
-    state: &mut ShellState,
-    jobs: &mut JobTable,
-) -> ExecFlow {
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    match fork_process() {
-        Ok(ForkResult::Child) => {
-            reset_child_signals();
-            state.in_subshell = true;
-            state.subshell_level = state.subshell_level.saturating_add(1);
-            state.options.interactive = false;
-            state.options.monitor = false;
-            let code = match eval_program_with_cond(prog, state, jobs, false) {
-                ExecFlow::Normal(c) | ExecFlow::Return(c) | ExecFlow::Exit(c) => c,
-                ExecFlow::Break(_) | ExecFlow::Continue(_) => 0,
-            };
-            crate::exec::run_exit_trap(state, jobs);
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-            exit_raw(code);
-        }
-        Ok(ForkResult::Parent(pid)) => {
-            let code = waitpid_blocking(pid, false)
-                .map(|st| st.exit_code())
-                .unwrap_or(1);
-            state.last_status = code;
-            ExecFlow::Normal(code)
-        }
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "orsh: fork: {e}");
-            state.last_status = 1;
-            ExecFlow::Normal(1)
+        CompoundCommand::Coproc { name, command } => {
+            crate::exec::coproc::eval_coproc(name, command, state, jobs)
         }
     }
 }

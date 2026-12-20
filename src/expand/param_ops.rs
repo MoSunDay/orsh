@@ -4,8 +4,8 @@
 use crate::arith::eval_arith;
 use crate::expand::glob::glob_match;
 use crate::expand::param::ParamResult;
-use crate::expand::split::shell_quote;
-use crate::expand::{expand_word_nosplit, ExpandCallbacks};
+use crate::expand::{expand_param_word_pieces, pieces_to_string, ExpandCallbacks};
+pub use crate::state::dynvars::transform_op;
 use crate::state::ShellState;
 
 /// Applies `${var:offset}` or `${var:offset:length}` on a scalar string (character-based, negative offsets).
@@ -78,50 +78,6 @@ pub fn modify_case(s: &str, pat: &str, upper: bool, all: bool) -> String {
         out.push(ch);
     }
     out
-}
-
-/// Applies Bash `${var@OP}` transformation operator (`Q`, `U`, `u`, `L`, `A`, `a`).
-pub fn transform_op(name: &str, val: &str, op: char, state: &ShellState) -> Result<String, String> {
-    match op {
-        'Q' => Ok(shell_quote(val)),
-        'U' => Ok(val.to_uppercase()),
-        'L' => Ok(val.to_lowercase()),
-        'u' => {
-            let mut chars = val.chars();
-            match chars.next() {
-                None => Ok(String::new()),
-                Some(first) => {
-                    let mut out = String::with_capacity(val.len());
-                    for uc in first.to_uppercase() {
-                        out.push(uc);
-                    }
-                    out.push_str(chars.as_str());
-                    Ok(out)
-                }
-            }
-        }
-        'a' => {
-            let flags = state
-                .scopes
-                .get(name)
-                .map(|e| e.attrs.flag_chars(e.is_indexed(), e.is_assoc()))
-                .unwrap_or_default();
-            Ok(if flags == "-" { String::new() } else { flags })
-        }
-        'A' => {
-            let flags = state
-                .scopes
-                .get(name)
-                .map(|e| e.attrs.flag_chars(e.is_indexed(), e.is_assoc()))
-                .unwrap_or_else(|| "-".to_owned());
-            if flags == "-" {
-                Ok(format!("{name}={}", shell_quote(val)))
-            } else {
-                Ok(format!("declare -{flags} {name}={}", shell_quote(val)))
-            }
-        }
-        _ => Err(format!("{name}: unknown transformation operator `@{op}`")),
-    }
 }
 
 /// Resolves `${name[sub]}` element list or scalar value, handling special arrays (`PIPESTATUS`, `FUNCNAME`, `BASH_REMATCH`).
@@ -197,6 +153,16 @@ fn lookup_special_array(
         "PIPESTATUS" => Some(state.pipestatus.iter().map(|c| c.to_string()).collect()),
         "FUNCNAME" => Some(state.func_names.iter().rev().cloned().collect()),
         "BASH_REMATCH" => Some(state.bash_rematch.clone()),
+        "DIRSTACK" => Some(state.dir_stack.clone()),
+        "BASH_SOURCE" => Some(state.bash_source.iter().rev().cloned().collect()),
+        "BASH_LINENO" => Some(
+            state
+                .bash_lineno
+                .iter()
+                .rev()
+                .map(|n| n.to_string())
+                .collect(),
+        ),
         _ => None,
     };
     let Some(items) = vec_opt else {
@@ -307,12 +273,14 @@ pub fn parse_default_op(op_rest: &str) -> Option<(bool, char, &str)> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn eval_default_op(
     name: &str,
     sub: Option<&str>,
     colon: bool,
     op: char,
     arg: &str,
+    in_dq: bool,
     state: &mut ShellState,
     cb: &mut ExpandCallbacks<'_>,
 ) -> Result<ParamResult, String> {
@@ -332,28 +300,30 @@ pub fn eval_default_op(
             if present {
                 Ok(lookup_to_result(lookup))
             } else {
-                Ok(ParamResult::Scalar(expand_word_nosplit(arg, state, cb)?))
+                Ok(ParamResult::Pieces(expand_param_word_pieces(
+                    arg, in_dq, false, state, cb,
+                )?))
             }
         }
         '+' => {
             if present {
-                Ok(ParamResult::Scalar(expand_word_nosplit(arg, state, cb)?))
+                Ok(ParamResult::Pieces(expand_param_word_pieces(
+                    arg, in_dq, false, state, cb,
+                )?))
             } else {
-                Ok(ParamResult::Scalar(String::new()))
+                Ok(ParamResult::Pieces(Vec::new()))
             }
         }
         '=' => {
             if present {
                 Ok(ParamResult::Scalar(cur_val.unwrap_or_default()))
             } else {
-                let val = expand_word_nosplit(arg, state, cb)?;
+                let val =
+                    pieces_to_string(&expand_param_word_pieces(arg, in_dq, false, state, cb)?);
                 if let Some(s) = sub {
-                    let is_assoc = state.scopes.get(name).is_some_and(|e| e.is_assoc());
-                    let idx = if is_assoc {
-                        None
-                    } else {
-                        Some(eval_arith(s, state)?)
-                    };
+                    let idx = (!state.scopes.get(name).is_some_and(|e| e.is_assoc()))
+                        .then(|| eval_arith(s, state))
+                        .transpose()?;
                     state
                         .scopes
                         .set_array_elem(name, s, idx, val.clone(), false)?;
@@ -370,7 +340,7 @@ pub fn eval_default_op(
                 let msg = if arg.is_empty() {
                     "parameter null or not set".to_owned()
                 } else {
-                    expand_word_nosplit(arg, state, cb)?
+                    pieces_to_string(&expand_param_word_pieces(arg, in_dq, false, state, cb)?)
                 };
                 Err(format!("{name}: {msg}"))
             }

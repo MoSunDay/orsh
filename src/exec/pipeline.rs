@@ -9,7 +9,7 @@ use crate::ast::{Command, Pipeline};
 use crate::exec::{eval_command, ExecFlow};
 use crate::jobs::{JobStatus, JobTable};
 use crate::state::ShellState;
-use crate::sys::fd::{close_fd, create_pipe_cloexec, dup2_fd};
+use crate::sys::fd::{close_fd, create_pipe_cloexec, dup2_fd, dup_cloexec_above};
 use crate::sys::is_executable_file;
 use crate::sys::proc::{
     execve_raw, exit_raw, fork_process, get_pid, set_pgid, waitpid_blocking, ForkResult, WaitStatus,
@@ -26,7 +26,12 @@ pub fn eval_pipeline(
 ) -> ExecFlow {
     let start_t = pipe.timed.then(Instant::now);
 
-    let flow = if pipe.segments.len() == 1 {
+    let flow = if pipe.segments.is_empty() {
+        let code = i32::from(pipe.negated);
+        state.pipestatus = vec![0];
+        state.last_status = code;
+        ExecFlow::Normal(code)
+    } else if pipe.segments.len() == 1 {
         let f = eval_command(
             &pipe.segments[0].command,
             state,
@@ -80,10 +85,12 @@ fn eval_multi_stage(pipe: &Pipeline, state: &mut ShellState, jobs: &mut JobTable
 
     let shell_pgid = get_pid();
     let interactive_tty = state.options.monitor && !state.in_subshell && is_tty(0);
+    let run_last_in_proc = state.options.lastpipe && !state.options.monitor;
+    let fork_count = if run_last_in_proc { n - 1 } else { n };
     let mut pgid: libc::pid_t = 0;
-    let mut pids = Vec::with_capacity(n);
+    let mut pids = Vec::with_capacity(fork_count);
 
-    for (idx, seg) in pipe.segments.iter().enumerate() {
+    for (idx, seg) in pipe.segments.iter().take(fork_count).enumerate() {
         match fork_process() {
             Ok(ForkResult::Child) => {
                 let child_pid = get_pid();
@@ -92,6 +99,7 @@ fn eval_multi_stage(pipe: &Pipeline, state: &mut ShellState, jobs: &mut JobTable
                     let _ = set_pgid(child_pid, target_pgid);
                 }
                 reset_child_signals();
+                state.close_saved_redir_fds();
                 state.in_subshell = true;
                 state.options.interactive = false;
                 state.options.monitor = false;
@@ -108,6 +116,9 @@ fn eval_multi_stage(pipe: &Pipeline, state: &mut ShellState, jobs: &mut JobTable
                 for &(r, w) in &pipes {
                     close_fd(r);
                     close_fd(w);
+                }
+                if matches!(seg.command, Command::Simple(_)) && !state.traps.contains_key("EXIT") {
+                    state.exec_in_place = true;
                 }
 
                 let code = match eval_command(&seg.command, state, jobs, false) {
@@ -133,16 +144,44 @@ fn eval_multi_stage(pipe: &Pipeline, state: &mut ShellState, jobs: &mut JobTable
         }
     }
 
-    for (r, w) in pipes {
-        close_fd(r);
+    let last_in_fd = run_last_in_proc.then(|| pipes[n - 2].0);
+    for (idx, (r, w)) in pipes.into_iter().enumerate() {
+        if !(run_last_in_proc && idx == n - 2) {
+            close_fd(r);
+        }
         close_fd(w);
     }
+
+    let last_flow = last_in_fd.map(|in_fd| {
+        let saved_stdin = dup_cloexec_above(0, 64)
+            .or_else(|_| dup_cloexec_above(0, 10))
+            .ok();
+        if let Some(sfd) = saved_stdin {
+            state.saved_redir_fds.push(sfd);
+        }
+        let _ = dup2_fd(in_fd, 0);
+        if in_fd != 0 {
+            close_fd(in_fd);
+        }
+        let f = eval_command(&pipe.segments[n - 1].command, state, jobs, false);
+        match saved_stdin {
+            Some(sfd) => {
+                let _ = dup2_fd(sfd, 0);
+                close_fd(sfd);
+                if let Some(pos) = state.saved_redir_fds.iter().rposition(|&fd| fd == sfd) {
+                    state.saved_redir_fds.remove(pos);
+                }
+            }
+            None => close_fd(0),
+        }
+        f
+    });
 
     if interactive_tty && pgid > 0 {
         let _ = tcsetpgrp_fd(0, pgid);
     }
 
-    let mut statuses = Vec::with_capacity(pids.len());
+    let mut statuses = Vec::with_capacity(n);
     let mut stopped_sig = None;
     for &pid in &pids {
         match waitpid_blocking(pid, interactive_tty) {
@@ -153,6 +192,9 @@ fn eval_multi_stage(pipe: &Pipeline, state: &mut ShellState, jobs: &mut JobTable
             Ok(st) => statuses.push(st.exit_code()),
             Err(_) => statuses.push(1),
         }
+    }
+    if let Some(f) = last_flow {
+        statuses.push(f.code());
     }
 
     if interactive_tty {
@@ -179,7 +221,10 @@ fn eval_multi_stage(pipe: &Pipeline, state: &mut ShellState, jobs: &mut JobTable
         code = i32::from(code == 0);
     }
     state.last_status = code;
-    ExecFlow::Normal(code)
+    match last_flow {
+        Some(f) if !matches!(f, ExecFlow::Normal(_)) => f,
+        _ => ExecFlow::Normal(code),
+    }
 }
 
 /// Resolves an external executable via `/` path or `$PATH` with `state.cmd_hash` cache.
@@ -235,6 +280,48 @@ pub fn resolve_command_path(cmd: &str, state: &mut ShellState) -> Result<String,
     Err((127, format!("orsh: {cmd}: command not found")))
 }
 
+/// Replaces the current subshell/background/pipeline child process directly with `path` (no extra fork).
+pub fn exec_external_in_place(
+    path: &str,
+    argv: &[String],
+    temp_env: &[(String, String)],
+    redirs: &[crate::ast::Redir],
+    state: &mut ShellState,
+    jobs: &mut JobTable,
+) -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let c_path = match CString::new(path) {
+        Ok(c) => c,
+        Err(_) => exit_raw(126),
+    };
+    let c_argv: Vec<CString> = argv
+        .iter()
+        .filter_map(|a| CString::new(a.as_str()).ok())
+        .collect();
+    let c_envp = state.export_env_cstrings(temp_env);
+    if let Err(e) = crate::exec::redir::apply_redirs(redirs, state, jobs, false) {
+        let _ = writeln!(std::io::stderr(), "orsh: {e}");
+        exit_raw(1);
+    }
+    let err = execve_raw(&c_path, &c_argv, &c_envp);
+    if err.raw_os_error() == Some(libc::ENOEXEC) {
+        let sh = CString::new("/bin/sh").unwrap();
+        let mut sh_argv = Vec::with_capacity(c_argv.len() + 1);
+        sh_argv.push(sh.clone());
+        sh_argv.push(c_path);
+        sh_argv.extend_from_slice(&c_argv[1..]);
+        let _ = execve_raw(&sh, &sh_argv, &c_envp);
+    }
+    let code = if err.raw_os_error() == Some(libc::ENOENT) {
+        127
+    } else {
+        126
+    };
+    let _ = writeln!(std::io::stderr(), "orsh: {path}: {err}");
+    exit_raw(code);
+}
+
 /// Forks and executes a single external command, managing process group, TTY, and `Ctrl+Z` stops.
 pub fn spawn_external_command(
     path: &str,
@@ -247,16 +334,6 @@ pub fn spawn_external_command(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
-    let c_path = match CString::new(path) {
-        Ok(c) => c,
-        Err(_) => return 126,
-    };
-    let c_argv: Vec<CString> = argv
-        .iter()
-        .filter_map(|a| CString::new(a.as_str()).ok())
-        .collect();
-    let c_envp = state.export_env_cstrings(temp_env);
-
     let shell_pgid = get_pid();
     let interactive_tty = state.options.monitor && !state.in_subshell && is_tty(0);
 
@@ -268,28 +345,9 @@ pub fn spawn_external_command(
                 let _ = tcsetpgrp_fd(0, pid);
             }
             reset_child_signals();
+            state.close_saved_redir_fds();
             state.in_subshell = true;
-            if let Err(e) = crate::exec::redir::apply_redirs(redirs, state, jobs, false) {
-                let _ = writeln!(std::io::stderr(), "orsh: {e}");
-                exit_raw(1);
-            }
-            let err = execve_raw(&c_path, &c_argv, &c_envp);
-            if err.raw_os_error() == Some(libc::ENOEXEC) {
-                // POSIX fallback: execute headerless script with `/bin/sh`.
-                let sh = CString::new("/bin/sh").unwrap();
-                let mut sh_argv = Vec::with_capacity(c_argv.len() + 1);
-                sh_argv.push(sh.clone());
-                sh_argv.push(c_path);
-                sh_argv.extend_from_slice(&c_argv[1..]);
-                let _ = execve_raw(&sh, &sh_argv, &c_envp);
-            }
-            let code = if err.raw_os_error() == Some(libc::ENOENT) {
-                127
-            } else {
-                126
-            };
-            let _ = writeln!(std::io::stderr(), "orsh: {path}: {err}");
-            exit_raw(code);
+            exec_external_in_place(path, argv, temp_env, redirs, state, jobs);
         }
         Ok(ForkResult::Parent(child_pid)) => {
             if interactive_tty {

@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use crate::exec::ExecFlow;
-use crate::expand::split::shell_quote;
+use crate::expand::split::{set_quote, shell_quote};
 use crate::state::ShellState;
 use crate::sys::signal::{
     ignore_signal, install_trap_handler, reset_signal_default, signal_from_name, signal_name,
@@ -14,7 +14,7 @@ pub fn cmd_set(args: &[String], state: &mut ShellState) -> ExecFlow {
         let mut out = std::io::stdout().lock();
         for (k, e) in state.scopes.merged_entries() {
             if let Some(v) = e.as_scalar_cow() {
-                let _ = writeln!(out, "{k}={}", shell_quote(&v));
+                let _ = writeln!(out, "{k}={}", set_quote(&v));
             }
         }
         return ExecFlow::Normal(0);
@@ -111,7 +111,7 @@ pub fn cmd_shopt(args: &[String], state: &mut ShellState) -> ExecFlow {
     }
 
     let names = &args[idx..];
-    if set_mode || unset_mode {
+    if (set_mode || unset_mode) && !names.is_empty() {
         let val = set_mode;
         let mut status = 0;
         for name in names {
@@ -138,6 +138,12 @@ pub fn cmd_shopt(args: &[String], state: &mut ShellState) -> ExecFlow {
     if names.is_empty() {
         if !quiet {
             for (k, v) in all {
+                if set_mode && !v {
+                    continue;
+                }
+                if unset_mode && v {
+                    continue;
+                }
                 if print_cmd {
                     let _ = writeln!(out, "shopt {} {k}", if v { "-s" } else { "-u" });
                 } else {

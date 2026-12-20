@@ -40,6 +40,10 @@ impl ScopeStack {
         self.frames.len()
     }
 
+    pub fn is_local_in_top_frame(&self, name: &str) -> bool {
+        self.frames.len() > 1 && self.frames.last().is_some_and(|f| f.contains_key(name))
+    }
+
     /// Resolves `name` walking from innermost local scope down to global scope, following `nameref`.
     pub fn resolve_name<'a>(&'a self, mut name: &'a str) -> &'a str {
         for _ in 0..16 {
@@ -102,12 +106,23 @@ impl ScopeStack {
             if auto_export {
                 entry.attrs.set(VarAttrs::EXPORTED);
             }
-            if entry.attrs.is_integer() {
-                let n = value.trim().parse::<i64>().unwrap_or(0);
-                entry.value = VarValue::IntFast(n);
-            } else {
-                let v = apply_case_transform(value, entry.attrs);
-                entry.value = VarValue::Scalar(v);
+            match &mut entry.value {
+                VarValue::Indexed(m) => {
+                    let v = apply_case_transform(value, entry.attrs);
+                    m.insert(0, v);
+                }
+                VarValue::Assoc(m) => {
+                    let v = apply_case_transform(value, entry.attrs);
+                    m.insert("0".to_owned(), v);
+                }
+                _ if entry.attrs.is_integer() => {
+                    let n = value.trim().parse::<i64>().unwrap_or(0);
+                    entry.value = VarValue::IntFast(n);
+                }
+                _ => {
+                    let v = apply_case_transform(value, entry.attrs);
+                    entry.value = VarValue::Scalar(v);
+                }
             }
         } else {
             let mut attrs = VarAttrs::empty();
@@ -134,7 +149,17 @@ impl ScopeStack {
                     if auto_export {
                         entry.attrs.set(VarAttrs::EXPORTED);
                     }
-                    entry.value = VarValue::IntFast(num);
+                    match &mut entry.value {
+                        VarValue::Indexed(m) => {
+                            m.insert(0, num.to_string());
+                        }
+                        VarValue::Assoc(m) => {
+                            m.insert("0".to_owned(), num.to_string());
+                        }
+                        _ => {
+                            entry.value = VarValue::IntFast(num);
+                        }
+                    }
                     return Ok(());
                 }
                 break;

@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use crate::exec::ExecFlow;
-use crate::expand::split::shell_quote;
+use crate::expand::split::printf_quote;
 use crate::state::ShellState;
 
 pub fn cmd_echo(args: &[String], state: &ShellState) -> ExecFlow {
@@ -74,16 +74,24 @@ pub fn cmd_printf(args: &[String], state: &mut ShellState) -> ExecFlow {
     let mut arg_pos = 0usize;
     let mut status = 0;
 
+    let start_elapsed = state.start_instant.elapsed().as_secs();
     loop {
         let start_arg = arg_pos;
-        let stop = format_once(fmt, rest, &mut arg_pos, &mut out, &mut status);
+        let stop = format_once(
+            fmt,
+            rest,
+            &mut arg_pos,
+            &mut out,
+            &mut status,
+            start_elapsed,
+        );
         if stop || arg_pos >= rest.len() || arg_pos == start_arg {
             break;
         }
     }
 
     if let Some(var) = target_var {
-        if let Err(e) = state.set_var(&var, out) {
+        if let Err(e) = crate::state::dynvars::assign_printf_target(&var, out, state) {
             let _ = writeln!(std::io::stderr(), "orsh: printf: {e}");
             return ExecFlow::Normal(1);
         }
@@ -103,6 +111,7 @@ fn format_once(
     arg_pos: &mut usize,
     out: &mut String,
     status: &mut i32,
+    start_elapsed: u64,
 ) -> bool {
     let bytes = fmt.as_bytes();
     let mut i = 0;
@@ -152,6 +161,16 @@ fn format_once(
         } else {
             None
         };
+        if bytes.get(i) == Some(&b'(') {
+            if let Some(rel_end) = fmt[i + 1..].find(")T") {
+                let time_fmt = &fmt[i + 1..i + 1 + rel_end];
+                i += rel_end + 3;
+                let raw_arg = next_arg(args, arg_pos);
+                let s = crate::state::dynvars::format_printf_time(time_fmt, raw_arg, start_elapsed);
+                out.push_str(&pad_str(&s, width, left_align, ' '));
+                continue;
+            }
+        }
         let Some(&spec) = bytes.get(i) else { break };
         i += 1;
         let raw_arg = next_arg(args, arg_pos);
@@ -171,25 +190,21 @@ fn format_once(
                 }
                 continue;
             }
-            b'q' => pad_str(&shell_quote(raw_arg), width, left_align, ' '),
+            b'q' => pad_str(&printf_quote(raw_arg), width, left_align, ' '),
             b'c' => {
                 let ch = raw_arg
                     .chars()
                     .next()
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
+                    .map_or_else(String::new, |c| c.to_string());
                 pad_str(&ch, width, left_align, ' ')
             }
             b'd' | b'i' => {
                 let n = parse_printf_i64(raw_arg, status);
-                let sign = if n < 0 {
-                    "-"
-                } else if plus_sign {
-                    "+"
-                } else if space_sign {
-                    " "
-                } else {
-                    ""
+                let sign = match (n < 0, plus_sign, space_sign) {
+                    (true, _, _) => "-",
+                    (false, true, _) => "+",
+                    (false, false, true) => " ",
+                    _ => "",
                 };
                 let digits = n.unsigned_abs().to_string();
                 let body = format!("{sign}{digits}");

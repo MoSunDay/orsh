@@ -41,7 +41,7 @@ fn printf_v_assigns_variable_and_q_quotes() {
         run("printf -v out 'x=%d' 7; echo \"$out\""),
         (0, "x=7\n".into())
     );
-    assert_eq!(run("printf '%q' 'a b'"), (0, "'a b'".into()));
+    assert_eq!(run("printf '%q' 'a b'"), (0, "a\\ b".into()));
     assert_eq!(run("printf '%b' 'hi\\nthere'"), (0, "hi\nthere".into()));
 }
 

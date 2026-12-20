@@ -41,6 +41,7 @@ fn parses_indexed_and_keyed_arrays() {
             ArrayItem::Keyed {
                 key: "5".into(),
                 value: "five".into(),
+                append: false,
             },
         ])
     );

@@ -4,6 +4,8 @@ use std::io::Write;
 use std::os::fd::RawFd;
 
 use crate::exec::ExecFlow;
+use crate::expand::split::shell_quote;
+use crate::jobs::JobTable;
 use crate::state::ShellState;
 use crate::sys::fd::{read_all_fd, read_fd_once};
 use crate::sys::tty::{get_termios, is_tty, poll_readable, set_termios};
@@ -15,6 +17,7 @@ pub fn cmd_read(args: &[String], state: &mut ShellState) -> ExecFlow {
     let mut arr_var: Option<String> = None;
     let mut delim = b'\n';
     let mut nchars: Option<usize> = None;
+    let mut exact_nchars = false;
     let mut timeout_ms: Option<i32> = None;
     let mut fd: RawFd = 0;
 
@@ -26,39 +29,61 @@ pub fn cmd_read(args: &[String], state: &mut ShellState) -> ExecFlow {
             break;
         }
         if a.starts_with('-') && a.len() > 1 {
-            for c in a[1..].chars() {
+            let mut chars = a[1..].chars();
+            while let Some(c) = chars.next() {
                 match c {
                     'r' => raw_mode = true,
                     's' => silent = true,
-                    'p' => {
-                        prompt = args.get(i + 1).cloned();
-                        i += 1;
-                    }
-                    'a' => {
-                        arr_var = args.get(i + 1).cloned();
-                        i += 1;
-                    }
-                    'd' => {
-                        delim = args
-                            .get(i + 1)
-                            .and_then(|s| s.as_bytes().first().copied())
-                            .unwrap_or(0);
-                        i += 1;
-                    }
-                    'n' | 'N' => {
-                        nchars = args.get(i + 1).and_then(|s| s.parse().ok());
-                        i += 1;
-                    }
-                    't' => {
-                        timeout_ms = args
-                            .get(i + 1)
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .map(|secs| (secs * 1000.0) as i32);
-                        i += 1;
-                    }
-                    'u' => {
-                        fd = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                        i += 1;
+                    'e' => {}
+                    'p' | 'a' | 'd' | 'n' | 'N' | 't' | 'u' | 'i' => {
+                        let rest = chars.as_str();
+                        let optarg = if !rest.is_empty() {
+                            Some(rest.to_owned())
+                        } else {
+                            i += 1;
+                            args.get(i).cloned()
+                        };
+                        match c {
+                            'p' => prompt = optarg,
+                            'a' => arr_var = optarg,
+                            'd' => {
+                                delim = optarg
+                                    .as_deref()
+                                    .and_then(|s| s.as_bytes().first().copied())
+                                    .unwrap_or(0);
+                            }
+                            'n' | 'N' => {
+                                nchars = optarg.as_deref().and_then(|s| s.parse().ok());
+                                exact_nchars = c == 'N';
+                            }
+                            't' => {
+                                timeout_ms = optarg
+                                    .as_deref()
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .map(|secs| (secs * 1000.0) as i32);
+                            }
+                            'u' => {
+                                let Some(val) = optarg else {
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "orsh: read: -u: option requires an argument"
+                                    );
+                                    return ExecFlow::Normal(2);
+                                };
+                                match val.parse::<RawFd>() {
+                                    Ok(f) if f >= 0 => fd = f,
+                                    _ => {
+                                        let _ = writeln!(
+                                            std::io::stderr(),
+                                            "orsh: read: {val}: invalid file descriptor specification"
+                                        );
+                                        return ExecFlow::Normal(1);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        break;
                     }
                     _ => {}
                 }
@@ -67,6 +92,10 @@ pub fn cmd_read(args: &[String], state: &mut ShellState) -> ExecFlow {
         } else {
             break;
         }
+    }
+
+    if timeout_ms == Some(0) {
+        return ExecFlow::Normal(i32::from(!poll_readable(fd, 0).unwrap_or(false)));
     }
 
     if let Some(ref p) = prompt {
@@ -108,7 +137,7 @@ pub fn cmd_read(args: &[String], state: &mut ShellState) -> ExecFlow {
                 break;
             }
             Ok(_) => {
-                if b[0] == delim && nchars.is_none() {
+                if !exact_nchars && b[0] == delim {
                     break;
                 }
                 if !raw_mode && b[0] == b'\\' {
@@ -225,50 +254,69 @@ fn split_read_fields(line: &str, ifs: &str, max_vars: Option<usize>) -> Vec<Stri
     fields
 }
 
-pub fn cmd_mapfile(args: &[String], state: &mut ShellState) -> ExecFlow {
+pub fn cmd_mapfile(args: &[String], state: &mut ShellState, jobs: &mut JobTable) -> ExecFlow {
     let mut strip_delim = false;
     let mut delim = b'\n';
     let mut fd: RawFd = 0;
     let mut skip: usize = 0;
     let mut max_lines: Option<usize> = None;
     let mut origin: usize = 0;
+    let mut callback: Option<String> = None;
+    let mut quantum: usize = 5000;
     let mut idx = 0;
     while idx < args.len() {
-        match args[idx].as_str() {
-            "-t" => strip_delim = true,
-            "-d" => {
-                delim = args
-                    .get(idx + 1)
-                    .and_then(|s| s.as_bytes().first().copied())
-                    .unwrap_or(0);
-                idx += 1;
-            }
-            "-u" => {
-                fd = args.get(idx + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                idx += 1;
-            }
-            "-s" => {
-                skip = args.get(idx + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                idx += 1;
-            }
-            "-n" => {
-                max_lines = args
-                    .get(idx + 1)
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&n| n > 0);
-                idx += 1;
-            }
-            "-O" => {
-                origin = args.get(idx + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                idx += 1;
-            }
-            "--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
+        let a = &args[idx];
+        if a == "--" {
+            idx += 1;
+            break;
         }
-        idx += 1;
+        if a.starts_with('-') && a.len() > 1 {
+            let mut chars = a[1..].chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    't' => strip_delim = true,
+                    'd' | 'u' | 's' | 'n' | 'O' | 'C' | 'c' => {
+                        let rest = chars.as_str();
+                        let val = if !rest.is_empty() {
+                            Some(rest.to_owned())
+                        } else {
+                            idx += 1;
+                            args.get(idx).cloned()
+                        };
+                        match c {
+                            'd' => {
+                                delim = val
+                                    .as_deref()
+                                    .and_then(|s| s.as_bytes().first().copied())
+                                    .unwrap_or(0);
+                            }
+                            'u' => fd = val.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
+                            's' => skip = val.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0),
+                            'n' => {
+                                max_lines = val
+                                    .as_deref()
+                                    .and_then(|s| s.parse().ok())
+                                    .filter(|&n| n > 0)
+                            }
+                            'O' => {
+                                origin = val.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0)
+                            }
+                            'C' => callback = val,
+                            'c' => {
+                                quantum =
+                                    val.as_deref().and_then(|s| s.parse().ok()).unwrap_or(5000)
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += 1;
+        } else {
+            break;
+        }
     }
     let var_name = args.get(idx).map(String::as_str).unwrap_or("MAPFILE");
     let raw = read_all_fd(fd).unwrap_or_default();
@@ -284,13 +332,22 @@ pub fn cmd_mapfile(args: &[String], state: &mut ShellState) -> ExecFlow {
     if start < raw.len() {
         lines.push(String::from_utf8_lossy(&raw[start..]).into_owned());
     }
-    let items: Vec<(Option<usize>, String)> = lines
+    let selected: Vec<String> = lines
         .into_iter()
         .skip(skip)
         .take(max_lines.unwrap_or(usize::MAX))
-        .enumerate()
-        .map(|(k, v)| (Some(origin + k), v))
         .collect();
+    let mut items: Vec<(Option<usize>, String)> = Vec::with_capacity(selected.len());
+    for (k, v) in selected.into_iter().enumerate() {
+        let elem_idx = origin + k;
+        if let Some(ref cb) = callback {
+            if quantum > 0 && (k + 1) % quantum == 0 {
+                let cmd = format!("{cb} {elem_idx} {}", shell_quote(&v));
+                let _ = crate::exec::eval_str(&cmd, state, jobs);
+            }
+        }
+        items.push((Some(elem_idx), v));
+    }
     let _ = state
         .scopes
         .set_indexed_array(var_name, items, false, state.options.allexport);

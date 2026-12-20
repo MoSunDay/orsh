@@ -8,6 +8,7 @@ use crate::state::ShellState;
 
 struct ArithEval<'a, 's> {
     tokens: &'a [ArithTok],
+    assoc_keys: &'a [String],
     pos: usize,
     state: &'s mut ShellState,
     depth: usize,
@@ -18,8 +19,18 @@ pub(crate) fn eval_tokens(
     state: &mut ShellState,
     depth: usize,
 ) -> Result<i64, String> {
+    eval_tokens_with_keys(tokens, &[], state, depth)
+}
+
+pub(crate) fn eval_tokens_with_keys(
+    tokens: &[ArithTok],
+    assoc_keys: &[String],
+    state: &mut ShellState,
+    depth: usize,
+) -> Result<i64, String> {
     let mut ev = ArithEval {
         tokens,
+        assoc_keys,
         pos: 0,
         state,
         depth,
@@ -121,6 +132,23 @@ impl<'a, 's> ArithEval<'a, 's> {
                 .get(name_ref)
                 .is_some_and(|e| e.is_assoc());
             if is_assoc {
+                if !self.assoc_keys.is_empty() {
+                    if let ArithTok::Num(slot) = self.peek() {
+                        if let Some(resolved) = self.assoc_keys.get(*slot as usize) {
+                            let key = resolved.clone();
+                            self.advance();
+                            if !matches!(self.peek(), ArithTok::RBracket) {
+                                return Err("expected `]` in array subscript".to_owned());
+                            }
+                            self.advance();
+                            return Ok(Some(LValue::Elem {
+                                name: name_ref,
+                                key,
+                                idx: None,
+                            }));
+                        }
+                    }
+                }
                 let mut key = String::new();
                 while !matches!(self.peek(), ArithTok::RBracket | ArithTok::Eof) {
                     match self.advance() {

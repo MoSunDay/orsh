@@ -131,13 +131,65 @@ pub fn eval_unary_test(op: &str, val: &str, state: &ShellState) -> Result<bool, 
         "-O" => fs::metadata(p).is_ok_and(|m| m.uid() == crate::sys::proc::get_euid()),
         "-G" => fs::metadata(p).is_ok_and(|m| m.gid() == unsafe { libc::getegid() }),
         "-t" => val.trim().parse::<i32>().is_ok_and(is_tty),
-        "-v" => state.scopes.get(val).is_some_and(|e| e.is_set()),
-        "-R" => state.scopes.get(val).is_some_and(|e| e.attrs.is_nameref()),
+        "-v" => check_var_is_set(val, state),
+        "-R" => state
+            .scopes
+            .get_raw(val)
+            .is_some_and(|e| e.attrs.is_nameref()),
         "-o" => state.options.get_named_option(val).unwrap_or(false),
         "-N" => fs::metadata(p).is_ok_and(|m| m.mtime() >= m.atime()),
         _ => return Err(format!("unknown unary test operator: {op}")),
     };
     Ok(ok)
+}
+
+fn check_var_is_set(spec: &str, state: &ShellState) -> bool {
+    if let Some((base, rest)) = spec.split_once('[') {
+        if let Some(sub) = rest.strip_suffix(']') {
+            let Some(entry) = state.scopes.get(base) else {
+                return matches!(
+                    base,
+                    "PIPESTATUS"
+                        | "FUNCNAME"
+                        | "DIRSTACK"
+                        | "BASH_SOURCE"
+                        | "BASH_LINENO"
+                        | "BASH_REMATCH"
+                );
+            };
+            if entry.is_assoc() {
+                return entry.get_assoc(sub).is_some();
+            }
+            if sub == "@" || sub == "*" {
+                return !entry.all_elements().is_empty();
+            }
+            let idx = sub
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .or_else(|| state.get_int_fast(sub.trim()))
+                .unwrap_or(0);
+            return entry.get_indexed(idx).is_some();
+        }
+    }
+    if state.scopes.get(spec).is_some_and(|e| e.is_set()) {
+        return true;
+    }
+    matches!(
+        spec,
+        "RANDOM"
+            | "SRANDOM"
+            | "SECONDS"
+            | "EPOCHSECONDS"
+            | "EPOCHREALTIME"
+            | "LINENO"
+            | "BASHPID"
+            | "BASH_SUBSHELL"
+            | "PPID"
+            | "UID"
+            | "EUID"
+            | "DIRSTACK"
+    )
 }
 
 pub fn eval_file_cmp(op: &str, lhs: &str, rhs: &str) -> bool {

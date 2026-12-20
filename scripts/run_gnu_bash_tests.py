@@ -3,38 +3,59 @@
 
 import argparse
 import os
+import signal
 import stat
 import subprocess
 import sys
 
 
 CORE_EXACT_SUITES = [
-    "test.tests",
-    "case.tests",
     "braces.tests",
-    "parser.tests",
+    "case.tests",
+    "comsub-eof.tests",
+    "dstack2.tests",
+    "dynvar.tests",
+    "extglob2.tests",
+    "extglob3.tests",
+    "getopts.tests",
+    "herestr.tests",
+    "invert.tests",
+    "lastpipe.tests",
+    "nquote.tests",
     "nquote2.tests",
     "nquote3.tests",
     "nquote5.tests",
-    "extglob2.tests",
-    "extglob3.tests",
-    "invert.tests",
+    "parser.tests",
+    "posix2.tests",
+    "posixexp2.tests",
+    "posixpipe.tests",
     "precedence.tests",
+    "procsub.tests",
+    "quote.tests",
     "strip.tests",
+    "test.tests",
+    "tilde.tests",
 ]
 
 EXTENDED_TRACKED_SUITES = [
-    "nquote.tests",
-    "casemod.tests",
-    "cond.tests",
-    "tilde.tests",
+    "tilde2.tests",
+    "attr.tests",
     "rhs-exp.tests",
+    "redir.tests",
+    "vredir.tests",
+    "heredoc.tests",
+    "new-exp.tests",
+    "comsub-posix.tests",
+    "appendop.tests",
+    "cond.tests",
+    "casemod.tests",
+    "dstack.tests",
     "set-e.tests",
+    "set-x.tests",
     "arith.tests",
     "arith-for.tests",
-    "appendop.tests",
-    "herestr.tests",
     "printf.tests",
+    "mapfile.tests",
     "exp.tests",
 ]
 
@@ -94,36 +115,44 @@ def ensure_gnu_bash_tests(tests_root):
     raise RuntimeError(f"failed to download GNU Bash 5.2.21 test suite into {tests_root}")
 
 
-def run_single_suite(suite, tests_dir, orsh_bin, bash_bin, base_env, timeout_s=6.0):
+def run_pg(cmd, cwd, env, timeout_s):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out, err, False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, err = proc.communicate()
+        return -9, out, err, True
+
+
+def run_single_suite(suite, tests_dir, orsh_bin, bash_bin, base_env, timeout_s=8.0):
     env_b = base_env.copy()
     env_b["THIS_SH"] = bash_bin
     env_o = base_env.copy()
     env_o["THIS_SH"] = orsh_bin
-    rb = subprocess.run(
-        [bash_bin, f"./{suite}"],
-        cwd=tests_dir,
-        env=env_b,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout_s,
-    )
-    ro = subprocess.run(
-        [orsh_bin, f"./{suite}"],
-        cwd=tests_dir,
-        env=env_o,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout_s,
-    )
-    bl = rb.stdout.splitlines()
-    ol = ro.stdout.splitlines()
+    rb_rc, rb_out, _, rb_to = run_pg([bash_bin, f"./{suite}"], tests_dir, env_b, timeout_s)
+    ro_rc, ro_out, _, ro_to = run_pg([orsh_bin, f"./{suite}"], tests_dir, env_o, timeout_s)
+    bl = rb_out.splitlines()
+    ol = ro_out.splitlines()
     matched = sum(1 for a, b in zip(bl, ol) if a == b)
-    exact = rb.stdout == ro.stdout and rb.returncode == ro.returncode
+    exact = (not rb_to) and (not ro_to) and (rb_out == ro_out) and (rb_rc == ro_rc)
     return {
         "suite": suite,
         "exact": exact,
-        "bash_rc": rb.returncode,
-        "orsh_rc": ro.returncode,
+        "timeout": ro_to,
+        "bash_rc": rb_rc,
+        "orsh_rc": ro_rc,
         "matched_lines": matched,
         "total_lines": len(bl),
     }

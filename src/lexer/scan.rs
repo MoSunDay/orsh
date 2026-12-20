@@ -14,10 +14,16 @@ struct Scanner<'a> {
     tokens: Vec<Token>,
     pending_heredocs: Vec<PendingHereDoc>,
     expect_heredoc_delim: Option<bool>,
+    allow_eof_heredoc: bool,
 }
 
 /// Scans `src` into a token sequence terminated by `TokenKind::Eof`.
 pub fn scan_tokens(src: &str) -> Result<Vec<Token>, LexError> {
+    scan_tokens_with_eof(src, false)
+}
+
+/// Scans `src`, optionally allowing EOF-terminated here-documents (non-interactive scripts).
+pub fn scan_tokens_with_eof(src: &str, allow_eof_heredoc: bool) -> Result<Vec<Token>, LexError> {
     let mut sc = Scanner {
         src,
         bytes: src.as_bytes(),
@@ -26,6 +32,7 @@ pub fn scan_tokens(src: &str) -> Result<Vec<Token>, LexError> {
         tokens: Vec::with_capacity(src.len() / 6 + 4),
         pending_heredocs: Vec::new(),
         expect_heredoc_delim: None,
+        allow_eof_heredoc,
     };
     sc.run()?;
     Ok(sc.tokens)
@@ -48,14 +55,7 @@ impl<'a> Scanner<'a> {
                 let line = self.line;
                 self.pos += 1;
                 self.line += 1;
-                self.tokens.push(Token {
-                    kind: TokenKind::Newline,
-                    span: Span {
-                        start,
-                        end: self.pos,
-                        line,
-                    },
-                });
+                self.push_tok(TokenKind::Newline, start, line);
                 if !self.pending_heredocs.is_empty() {
                     consume_pending_heredocs(
                         self.src,
@@ -63,6 +63,7 @@ impl<'a> Scanner<'a> {
                         &mut self.line,
                         &mut self.pending_heredocs,
                         &mut self.tokens,
+                        self.allow_eof_heredoc,
                     )?;
                 }
                 continue;
@@ -77,18 +78,32 @@ impl<'a> Scanner<'a> {
             self.scan_word()?;
         }
         if !self.pending_heredocs.is_empty() {
-            let delim = self.pending_heredocs[0].delimiter.clone();
-            return Err(LexError::Incomplete(IncompleteReason::HereDoc(delim)));
+            if !self.allow_eof_heredoc {
+                let delim = self.pending_heredocs[0].delimiter.clone();
+                return Err(LexError::Incomplete(IncompleteReason::HereDoc(delim)));
+            }
+            consume_pending_heredocs(
+                self.src,
+                &mut self.pos,
+                &mut self.line,
+                &mut self.pending_heredocs,
+                &mut self.tokens,
+                true,
+            )?;
         }
+        self.push_tok(TokenKind::Eof, self.pos, self.line);
+        Ok(())
+    }
+
+    fn push_tok(&mut self, kind: TokenKind, start: usize, line: usize) {
         self.tokens.push(Token {
-            kind: TokenKind::Eof,
+            kind,
             span: Span {
-                start: self.pos,
+                start,
                 end: self.pos,
-                line: self.line,
+                line,
             },
         });
-        Ok(())
     }
 
     fn skip_spaces_and_line_cont(&mut self) {
@@ -135,14 +150,7 @@ impl<'a> Scanner<'a> {
             {
                 self.pos = end_pos;
                 self.line = end_line;
-                self.tokens.push(Token {
-                    kind: TokenKind::ArithCmd(inner),
-                    span: Span {
-                        start,
-                        end: end_pos,
-                        line,
-                    },
-                });
+                self.push_tok(TokenKind::ArithCmd(inner), start, line);
                 return Ok(true);
             }
         }
@@ -180,14 +188,7 @@ impl<'a> Scanner<'a> {
             self.expect_heredoc_delim = Some(strip_tabs);
         }
         self.pos += len;
-        self.tokens.push(Token {
-            kind,
-            span: Span {
-                start,
-                end: self.pos,
-                line,
-            },
-        });
+        self.push_tok(kind, start, line);
         Ok(true)
     }
 
@@ -286,7 +287,7 @@ impl<'a> Scanner<'a> {
                 }
                 b'$' => {
                     let d_start = self.pos;
-                    let (np, nln) = scan_dollar_expr(self.bytes, self.pos, self.line)?;
+                    let (np, nln) = scan_dollar_expr(self.bytes, self.pos, self.line, false)?;
                     word.push_str(&self.src[d_start..np]);
                     self.pos = np;
                     self.line = nln;
@@ -323,7 +324,7 @@ impl<'a> Scanner<'a> {
             }
             if word.starts_with('{') && word.ends_with('}') && word.len() > 2 {
                 let inner = &word[1..word.len() - 1];
-                if is_valid_ident(inner) {
+                if is_valid_var_fd_name(inner) {
                     self.tokens.push(Token {
                         kind: TokenKind::IoVarName(inner.to_owned()),
                         span,
@@ -370,4 +371,14 @@ fn is_valid_ident(s: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_valid_var_fd_name(s: &str) -> bool {
+    if is_valid_ident(s) {
+        return true;
+    }
+    if let Some((base, rest)) = s.split_once('[') {
+        return is_valid_ident(base) && rest.ends_with(']') && rest.len() > 1;
+    }
+    false
 }

@@ -1,5 +1,49 @@
 //! POSIX `set` options and Bash `shopt` options.
 
+use std::collections::BTreeMap;
+
+/// Default Bash 5.2 auxiliary `shopt` options stored in `extra_shopts`.
+const EXTRA_SHOPT_DEFAULTS: &[(&str, bool)] = &[
+    ("assoc_expand_once", false),
+    ("cdable_vars", false),
+    ("checkhash", false),
+    ("checkjobs", false),
+    ("checkwinsize", true),
+    ("cmdhist", true),
+    ("compat31", false),
+    ("compat32", false),
+    ("compat40", false),
+    ("compat41", false),
+    ("compat42", false),
+    ("compat43", false),
+    ("compat44", false),
+    ("complete_fullquote", true),
+    ("direxpand", false),
+    ("dirspell", false),
+    ("execfail", false),
+    ("extdebug", false),
+    ("force_fignore", true),
+    ("globasciiranges", true),
+    ("globskipdots", true),
+    ("gnu_errfmt", false),
+    ("histreedit", false),
+    ("histverify", false),
+    ("hostcomplete", true),
+    ("huponexit", false),
+    ("interactive_comments", true),
+    ("lithist", false),
+    ("localvar_inherit", false),
+    ("localvar_unset", false),
+    ("login_shell", false),
+    ("mailwarn", false),
+    ("no_empty_cmd_completion", false),
+    ("progcomp", true),
+    ("progcomp_alias", false),
+    ("promptvars", true),
+    ("restricted_shell", false),
+    ("sourcepath", true),
+];
+
 /// Shell execution flags (`set -o` and `shopt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellOptions {
@@ -37,6 +81,9 @@ pub struct ShellOptions {
     pub xpg_echo: bool,
     pub extquote: bool,
     pub inherit_errexit: bool,
+    pub varredir_close: bool,
+    pub patsub_replacement: bool,
+    pub extra_shopts: BTreeMap<&'static str, bool>,
 }
 
 impl Default for ShellOptions {
@@ -74,6 +121,9 @@ impl Default for ShellOptions {
             xpg_echo: false,
             extquote: true,
             inherit_errexit: false,
+            varredir_close: false,
+            patsub_replacement: true,
+            extra_shopts: EXTRA_SHOPT_DEFAULTS.iter().copied().collect(),
         }
     }
 }
@@ -244,14 +294,22 @@ impl ShellOptions {
             "xpg_echo" => self.xpg_echo = enabled,
             "extquote" => self.extquote = enabled,
             "inherit_errexit" => self.inherit_errexit = enabled,
-            _ => return Err(format!("shopt: {name}: invalid shell option name")),
+            "varredir_close" => self.varredir_close = enabled,
+            "patsub_replacement" => self.patsub_replacement = enabled,
+            other => {
+                if let Some(slot) = self.extra_shopts.get_mut(other) {
+                    *slot = enabled;
+                } else {
+                    return Err(format!("shopt: {other}: invalid shell option name"));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Lists all `shopt` options as `(name, enabled)` pairs.
+    /// Lists all `shopt` options sorted alphabetically as `(name, enabled)` pairs.
     pub fn list_shopts(&self) -> Vec<(&'static str, bool)> {
-        vec![
+        let mut all = vec![
             ("autocd", self.autocd),
             ("cdspell", self.cdspell),
             ("dotglob", self.dotglob),
@@ -266,8 +324,13 @@ impl ShellOptions {
             ("nocaseglob", self.nocaseglob),
             ("nocasematch", self.nocasematch),
             ("nullglob", self.nullglob),
+            ("patsub_replacement", self.patsub_replacement),
             ("shift_verbose", self.shift_verbose),
+            ("varredir_close", self.varredir_close),
             ("xpg_echo", self.xpg_echo),
-        ]
+        ];
+        all.extend(self.extra_shopts.iter().map(|(&k, &v)| (k, v)));
+        all.sort_by_key(|(k, _)| *k);
+        all
     }
 }

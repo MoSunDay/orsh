@@ -1,5 +1,6 @@
 //! Fast 64-bit Bash-aligned arithmetic tokenizer and public API.
 
+pub mod assoc;
 pub mod eval;
 pub mod ops;
 #[cfg(test)]

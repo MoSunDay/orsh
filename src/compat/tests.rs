@@ -192,7 +192,8 @@ bindkey '^g' my_widget_fn
     // Verify ReplDelegate executes custom ZLE widget and syncs BUFFER back
     let mut hist = History::new();
     hist.push("git status -sb", 1, 0);
-    let mut del = ReplDelegate::new(&mut hist, &mut jobs);
+    st.history = Some(hist);
+    let mut del = ReplDelegate::new(&mut jobs);
     let mut buf = EditBuffer::new();
     buf.set_text("hello".into());
     del.on_custom_widget("my_widget_fn", &mut buf, &mut st);

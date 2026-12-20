@@ -6,13 +6,17 @@ use crate::expand::param_ops::{
     eval_default_op, lookup_param, modify_case, parse_default_op, parse_param_head, slice_elements,
     slice_string, split_slice_args, split_subst_pat_rep, transform_op, ParamLookup,
 };
-use crate::expand::{expand_pattern_word, expand_word_nosplit, ExpandCallbacks};
+use crate::expand::split::Piece;
+use crate::expand::{
+    expand_patsub_rep_word, expand_pattern_word, expand_word_nosplit, ExpandCallbacks,
+};
 use crate::state::ShellState;
 
-/// Outcome of expanding a `${...}` expression: either a scalar string or an array expansion.
+/// Outcome of expanding a `${...}` expression: scalar, quoted-aware pieces, or array expansion.
 #[derive(Debug, Clone)]
 pub enum ParamResult {
     Scalar(String),
+    Pieces(Vec<Piece>),
     Array {
         elems: Vec<String>,
         join_with_ifs: bool,
@@ -22,6 +26,7 @@ pub enum ParamResult {
 /// Evaluates the body inside `${ body }`.
 pub fn expand_braced_param(
     body: &str,
+    in_dq: bool,
     state: &mut ShellState,
     cb: &mut ExpandCallbacks<'_>,
 ) -> Result<ParamResult, String> {
@@ -49,7 +54,7 @@ pub fn expand_braced_param(
                 b':' | b'-' | b'=' | b'?' | b'+' | b'#' | b'%' | b'/'
             )
         {
-            return eval_indirect(rest, state, cb);
+            return eval_indirect(rest, in_dq, state, cb);
         }
     }
 
@@ -83,7 +88,16 @@ pub fn expand_braced_param(
 
     // 3. Default / Assign / Error / Alternate: `:-`, `-`, `:=`, `=`, `:?`, `?`, `:+`, `+`
     if let Some((colon, op, arg)) = parse_default_op(op_rest) {
-        return eval_default_op(name, sub_expanded.as_deref(), colon, op, arg, state, cb);
+        return eval_default_op(
+            name,
+            sub_expanded.as_deref(),
+            colon,
+            op,
+            arg,
+            in_dq,
+            state,
+            cb,
+        );
     }
 
     // 4. Substring slicing `${var:offset[:len]}` (note: `:-` etc. already handled above!)
@@ -183,7 +197,8 @@ pub fn expand_braced_param(
         };
         let (pat_raw, rep_raw) = split_subst_pat_rep(rest);
         let pat = expand_pattern_word(pat_raw, state, cb)?;
-        let rep = expand_word_nosplit(rep_raw, state, cb)?;
+        let patsub_repl = state.options.patsub_replacement;
+        let rep = expand_patsub_rep_word(rep_raw, patsub_repl, state, cb)?;
         return Ok(apply_to_lookup(lookup, |s| {
             replace_glob(
                 s,
@@ -192,6 +207,7 @@ pub fn expand_braced_param(
                 mode,
                 state.options.nocasematch,
                 state.options.extglob,
+                patsub_repl,
             )
         }));
     }
@@ -222,9 +238,23 @@ pub fn expand_braced_param(
         }));
     }
 
-    // 8. Transformation operator: `@Q`, `@U`, `@u`, `@L`, `@A`, `@a`
+    // 8. Transformation operator: `@Q`, `@E`, `@P`, `@U`, `@u`, `@L`, `@A`, `@a`, `@K`, `@k`
     if let Some(tr) = op_rest.strip_prefix('@') {
         if let Some(op_ch) = tr.chars().next() {
+            if matches!(op_ch, 'K' | 'k')
+                && matches!(sub_expanded.as_deref(), Some("@") | Some("*"))
+            {
+                if let Some(entry) = state.scopes.get(name) {
+                    if let Some(elems) =
+                        crate::state::dynvars::format_kv_transform(&entry.value, op_ch == 'k')
+                    {
+                        return Ok(ParamResult::Array {
+                            elems,
+                            join_with_ifs: sub_expanded.as_deref() == Some("*"),
+                        });
+                    }
+                }
+            }
             return match lookup {
                 ParamLookup::Scalar(v) => Ok(ParamResult::Scalar(transform_op(
                     name,
@@ -285,6 +315,7 @@ fn eval_length(
 
 fn eval_indirect(
     rest: &str,
+    in_dq: bool,
     state: &mut ShellState,
     cb: &mut ExpandCallbacks<'_>,
 ) -> Result<ParamResult, String> {
@@ -316,6 +347,13 @@ fn eval_indirect(
             "BASH_REMATCH" => (0..state.bash_rematch.len())
                 .map(|i| i.to_string())
                 .collect(),
+            "DIRSTACK" => (0..state.dir_stack.len()).map(|i| i.to_string()).collect(),
+            "BASH_SOURCE" => (0..state.bash_source.len())
+                .map(|i| i.to_string())
+                .collect(),
+            "BASH_LINENO" => (0..state.bash_lineno.len())
+                .map(|i| i.to_string())
+                .collect(),
             _ => state
                 .scopes
                 .get(name)
@@ -334,7 +372,7 @@ fn eval_indirect(
         return Ok(ParamResult::Scalar(String::new()));
     }
     let next_body = format!("{target_name}{tail}");
-    expand_braced_param(&next_body, state, cb)
+    expand_braced_param(&next_body, in_dq, state, cb)
 }
 
 fn apply_to_lookup(lookup: ParamLookup, f: impl Fn(&str) -> String) -> ParamResult {

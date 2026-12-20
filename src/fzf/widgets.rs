@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::builtins::core::cmd_cd;
-use crate::fzf::{run_fzf_stdin, shell_quote, FzfResult};
+use crate::fzf::native_ui::NativeFzfConfig;
+use crate::fzf::{run_fzf_picker, shell_quote, FzfResult};
 use crate::history::History;
 use crate::line_editor::buffer::EditBuffer;
 use crate::state::ShellState;
@@ -34,11 +35,22 @@ pub fn build_history_fzf_payload(history: &History) -> Vec<u8> {
 /// replacing `buf` on selection or leaving `buf` intact on Esc/Ctrl+C.
 /// Falls back to built-in reverse substring search when `fzf` is not installed.
 pub fn fzf_history_widget(buf: &mut EditBuffer, history: &History, state: &ShellState) -> bool {
-    let payload = build_history_fzf_payload(history);
-    if payload.is_empty() {
+    let candidates: Vec<String> = history
+        .unique_recent()
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    if candidates.is_empty() {
         return false;
     }
     let query = buf.text().to_owned();
+    let cfg = NativeFzfConfig {
+        prompt: "HIST> ".to_owned(),
+        initial_query: query.clone(),
+        multi: false,
+        max_height: 12,
+        preserve_order_tiebreak: true,
+    };
     let mut extra = vec![
         "--height=40%".to_owned(),
         "--layout=reverse".to_owned(),
@@ -52,7 +64,14 @@ pub fn fzf_history_widget(buf: &mut EditBuffer, history: &History, state: &Shell
         extra.push(format!("--query={query}"));
     }
 
-    match run_fzf_stdin(state, &payload, Some("FZF_CTRL_R_OPTS"), &extra, true) {
+    match run_fzf_picker(
+        state,
+        &candidates,
+        &cfg,
+        Some("FZF_CTRL_R_OPTS"),
+        &extra,
+        true,
+    ) {
         FzfResult::Selected(mut items) => {
             if let Some(chosen) = items.pop() {
                 buf.set_text(chosen);
@@ -85,22 +104,34 @@ pub fn fzf_file_widget(buf: &mut EditBuffer, state: &ShellState) -> bool {
         .or_else(|| state.get_var_str("FZF_DEFAULT_COMMAND"))
         .filter(|s| !s.trim().is_empty());
 
-    let input = match custom_cmd {
-        Some(cmd) => run_candidate_command(&cmd, &cwd),
-        None => collect_fs_candidates(&cwd, false, MAX_WALK_DEPTH, MAX_WALK_ITEMS).join("\n"),
+    let candidates: Vec<String> = match custom_cmd {
+        Some(cmd) => run_candidate_command(&cmd, &cwd)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        None => collect_fs_candidates(&cwd, false, MAX_WALK_DEPTH, MAX_WALK_ITEMS),
     };
-    if input.is_empty() {
+    if candidates.is_empty() {
         return false;
     }
 
+    let cfg = NativeFzfConfig {
+        prompt: "FILE> ".to_owned(),
+        initial_query: String::new(),
+        multi: true,
+        max_height: 12,
+        preserve_order_tiebreak: false,
+    };
     let extra = vec![
         "--height=40%".to_owned(),
         "--layout=reverse".to_owned(),
         "-m".to_owned(),
     ];
-    match run_fzf_stdin(
+    match run_fzf_picker(
         state,
-        input.as_bytes(),
+        &candidates,
+        &cfg,
         Some("FZF_CTRL_T_OPTS"),
         &extra,
         false,
@@ -129,22 +160,34 @@ pub fn fzf_cd_widget(state: &mut ShellState) -> bool {
         .get_var_str("FZF_ALT_C_COMMAND")
         .filter(|s| !s.trim().is_empty());
 
-    let input = match custom_cmd {
-        Some(cmd) => run_candidate_command(&cmd, &cwd),
-        None => collect_fs_candidates(&cwd, true, MAX_WALK_DEPTH, MAX_WALK_ITEMS).join("\n"),
+    let candidates: Vec<String> = match custom_cmd {
+        Some(cmd) => run_candidate_command(&cmd, &cwd)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        None => collect_fs_candidates(&cwd, true, MAX_WALK_DEPTH, MAX_WALK_ITEMS),
     };
-    if input.is_empty() {
+    if candidates.is_empty() {
         return false;
     }
 
+    let cfg = NativeFzfConfig {
+        prompt: "CD> ".to_owned(),
+        initial_query: String::new(),
+        multi: false,
+        max_height: 12,
+        preserve_order_tiebreak: false,
+    };
     let extra = vec![
         "--height=40%".to_owned(),
         "--layout=reverse".to_owned(),
         "+m".to_owned(),
     ];
-    match run_fzf_stdin(
+    match run_fzf_picker(
         state,
-        input.as_bytes(),
+        &candidates,
+        &cfg,
         Some("FZF_ALT_C_OPTS"),
         &extra,
         false,

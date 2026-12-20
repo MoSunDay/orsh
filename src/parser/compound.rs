@@ -25,54 +25,65 @@ impl Parser {
                     line,
                 }));
             }
-            TokenKind::Word(w) => match w.as_str() {
-                "if" => {
-                    let body = self.parse_if()?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound { body, redirs, line }));
-                }
-                "for" | "select" => {
-                    let body = self.parse_for()?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound { body, redirs, line }));
-                }
-                "while" => {
-                    let body = self.parse_while_until(false)?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound { body, redirs, line }));
-                }
-                "until" => {
-                    let body = self.parse_while_until(true)?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound { body, redirs, line }));
-                }
-                "case" => {
-                    let body = self.parse_case()?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound { body, redirs, line }));
-                }
-                "{" => {
-                    let body = self.parse_brace_group()?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound { body, redirs, line }));
-                }
-                "[[" => {
-                    let cond = self.parse_cond_cmd()?;
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(Some(Command::Compound {
-                        body: CompoundCommand::CondCmd(cond),
-                        redirs,
-                        line,
-                    }));
-                }
-                "function" => {
+            TokenKind::Word(w) => {
+                if w == "function" {
                     return Ok(Some(self.parse_function_keyword()?));
                 }
-                _ => {}
-            },
+                if w == "coproc" {
+                    return Ok(Some(self.parse_coproc()?));
+                }
+                let body = match w.as_str() {
+                    "if" => self.parse_if()?,
+                    "for" | "select" => self.parse_for()?,
+                    "while" => self.parse_while_until(false)?,
+                    "until" => self.parse_while_until(true)?,
+                    "case" => self.parse_case()?,
+                    "{" => self.parse_brace_group()?,
+                    "[[" => CompoundCommand::CondCmd(self.parse_cond_cmd()?),
+                    _ => return Ok(None),
+                };
+                let redirs = self.parse_trailing_redirs()?;
+                return Ok(Some(Command::Compound { body, redirs, line }));
+            }
             _ => {}
         }
         Ok(None)
+    }
+
+    fn parse_coproc(&mut self) -> Result<Command, ParseError> {
+        let line = self.current_line();
+        self.advance();
+        let mut name = "COPROC".to_owned();
+        let command = if self.starts_compound_at(0) {
+            self.parse_command()?
+        } else if matches!(&self.peek().kind, TokenKind::Word(w) if is_valid_ident(w))
+            && self.starts_compound_at(1)
+        {
+            if let TokenKind::Word(w) = self.advance().kind {
+                name = w;
+            }
+            self.parse_command()?
+        } else {
+            self.parse_simple_or_func()?
+        };
+        Ok(Command::Compound {
+            body: CompoundCommand::Coproc {
+                name,
+                command: Box::new(command),
+            },
+            redirs: Vec::new(),
+            line,
+        })
+    }
+
+    fn starts_compound_at(&self, offset: usize) -> bool {
+        matches!(
+            &self.peek_at(offset).kind,
+            TokenKind::LParen | TokenKind::ArithCmd(_)
+        ) || matches!(
+            self.peek_at(offset).kind.as_word(),
+            Some("if" | "for" | "select" | "while" | "until" | "case" | "{" | "[[")
+        )
     }
 
     fn parse_subshell(&mut self) -> Result<CompoundCommand, ParseError> {

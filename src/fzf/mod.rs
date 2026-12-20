@@ -1,9 +1,12 @@
-//! Native `fzf` integration (`Ctrl+R`, `Ctrl+T`, `Alt+C`, `**` triggers).
+//! Native zero-fork `fzf` engine + optional external `fzf` fallback (`Ctrl+R`, `Ctrl+T`,
+//! `Alt+C`, `**` triggers).
 //!
-//! Discovers `$HOME/.fzf/bin/fzf` first (matching `~/.fzf.zsh`), then `$PATH`,
-//! honors all `FZF_*` env vars, streams in-memory deduplicated candidates without
-//! extra shell/awk forks, and degrades gracefully when `fzf` is unavailable.
+//! Uses a built-in pure-Rust inline fuzzy TUI by default (`ORSH_FZF_MODE=auto|native`),
+//! automatically delegating to external `$HOME/.fzf/bin/fzf` when `ORSH_FZF_MODE=external`
+//! or when `FZF_*_OPTS` requests external-only flags (`--preview`, `--bind`, `--tmux`).
 
+pub mod fuzzy;
+pub mod native_ui;
 pub mod trigger;
 pub mod widgets;
 
@@ -15,7 +18,98 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::fzf::native_ui::{run_native_fzf, NativeFzfConfig};
 use crate::state::ShellState;
+
+/// Execution backend selected for interactive fuzzy selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FzfMode {
+    Native,
+    External,
+}
+
+/// Resolves whether to run the built-in pure-Rust zero-fork TUI or external `fzf`.
+///
+/// Controlled by `$ORSH_FZF_MODE` (`native`, `external`, or default `auto`).
+/// In `auto` mode, external `fzf` is only used when `FZF_DEFAULT_OPTS` or the active
+/// widget's `FZF_*_OPTS` uses external-only flags (`--preview`, `--bind`, `--tmux`,
+/// `--with-nth`) and an external `fzf` binary is available.
+pub fn resolve_fzf_mode(state: &ShellState, widget_opts_var: Option<&str>) -> FzfMode {
+    if let Some(mode) = state.get_var_str("ORSH_FZF_MODE") {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "native" | "builtin" => return FzfMode::Native,
+            "external" | "bin" => return FzfMode::External,
+            _ => {}
+        }
+    }
+    if has_external_only_opts(state, widget_opts_var) && find_fzf_binary(state).is_some() {
+        FzfMode::External
+    } else {
+        FzfMode::Native
+    }
+}
+
+fn has_external_only_opts(state: &ShellState, widget_opts_var: Option<&str>) -> bool {
+    let mut all_opts = Vec::new();
+    if let Some(def) = state.get_var_str("FZF_DEFAULT_OPTS") {
+        all_opts.extend(split_shell_opts(&def));
+    }
+    if let Some(var) = widget_opts_var {
+        if let Some(val) = state.get_var_str(var) {
+            all_opts.extend(split_shell_opts(&val));
+        }
+    }
+    all_opts.iter().any(|tok| {
+        tok == "--preview"
+            || tok.starts_with("--preview=")
+            || tok == "--preview-window"
+            || tok.starts_with("--preview-window=")
+            || tok == "--bind"
+            || tok.starts_with("--bind=")
+            || tok == "--tmux"
+            || tok.starts_with("--tmux=")
+            || tok == "--with-nth"
+            || tok.starts_with("--with-nth=")
+    })
+}
+
+/// Unified picker entrypoint dispatching to pure-Rust zero-fork `native_ui` or external `fzf`.
+pub fn run_fzf_picker(
+    state: &ShellState,
+    candidates: &[String],
+    cfg: &NativeFzfConfig,
+    widget_opts_var: Option<&str>,
+    extra_external_args: &[String],
+    null_delimited_out: bool,
+) -> FzfResult {
+    if candidates.is_empty() {
+        return FzfResult::Cancelled;
+    }
+    if resolve_fzf_mode(state, widget_opts_var) == FzfMode::Native {
+        return run_native_fzf(candidates, cfg);
+    }
+    let payload: Vec<u8> = if null_delimited_out {
+        let cap: usize = candidates.iter().map(|s| s.len() + 1).sum();
+        let mut buf = Vec::with_capacity(cap);
+        for item in candidates {
+            buf.extend_from_slice(item.as_bytes());
+            buf.push(0);
+        }
+        buf
+    } else {
+        candidates.join("\n").into_bytes()
+    };
+    match run_fzf_stdin(
+        state,
+        &payload,
+        widget_opts_var,
+        extra_external_args,
+        null_delimited_out,
+    ) {
+        FzfResult::Unavailable => run_native_fzf(candidates, cfg),
+        other => other,
+    }
+}
 
 /// Result of running `fzf` over a candidate stream.
 #[derive(Debug, Clone, PartialEq, Eq)]

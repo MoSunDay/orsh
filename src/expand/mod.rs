@@ -4,6 +4,7 @@
 
 pub mod brace;
 pub mod glob;
+pub mod glob_ops;
 pub mod param;
 pub mod param_ops;
 pub mod pathname;
@@ -12,15 +13,18 @@ pub mod split;
 mod tests;
 #[cfg(test)]
 mod tests_extra;
+pub mod tilde;
 pub mod word;
 
 use crate::expand::brace::expand_braces;
 use crate::expand::pathname::{escape_glob_chars, expand_pathname};
-use crate::expand::split::{split_and_prepare_glob, Piece};
-use crate::expand::word::{expand_dollar, expand_word_to_pieces, unescape_backtick};
+use crate::expand::split::{decode_ansi_c, split_and_prepare_glob, Piece};
+pub use crate::expand::tilde::expand_tilde;
+use crate::expand::word::{
+    expand_dollar, expand_double_quoted, expand_word_to_pieces, unescape_backtick,
+};
 use crate::lexer::subscan::scan_backtick;
 use crate::state::ShellState;
-use crate::sys;
 
 /// Dependency-injected callbacks for command substitution `$(...)` and process substitution `<(...)`.
 pub struct ExpandCallbacks<'a> {
@@ -95,7 +99,8 @@ pub fn expand_pattern_word(
     state: &mut ShellState,
     cb: &mut ExpandCallbacks<'_>,
 ) -> Result<String, String> {
-    let pieces = expand_word_to_pieces(word, state, cb)?;
+    let tilde_word = expand_tilde(word, state, false);
+    let pieces = expand_word_to_pieces(&tilde_word, state, cb)?;
     let mut out = String::new();
     for p in pieces {
         if let Piece::Text { text, quoted } = p {
@@ -109,8 +114,147 @@ pub fn expand_pattern_word(
     Ok(out)
 }
 
+/// Expands the replacement string of `${var/pat/rep}`, escaping quoted `&`/`\` when `patsub_replacement` is on.
+pub(crate) fn expand_patsub_rep_word(
+    word: &str,
+    patsub_repl: bool,
+    state: &mut ShellState,
+    cb: &mut ExpandCallbacks<'_>,
+) -> Result<String, String> {
+    if !patsub_repl {
+        return expand_word_nosplit(word, state, cb);
+    }
+    let pieces = expand_word_to_pieces(word, state, cb)?;
+    let mut out = String::new();
+    for p in pieces {
+        if let Piece::Text { text, quoted } = p {
+            if quoted {
+                for ch in text.chars() {
+                    if ch == '&' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+            } else {
+                out.push_str(&text);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Expands the argument word of `${var:-word}` / `${var:+word}` respecting whether the enclosing
+/// parameter expansion is inside double quotes (`in_dq`).
+pub(crate) fn expand_param_word_pieces(
+    word: &str,
+    in_dq: bool,
+    is_assign_op: bool,
+    state: &mut ShellState,
+    cb: &mut ExpandCallbacks<'_>,
+) -> Result<Vec<Piece>, String> {
+    if !in_dq {
+        let tilde_word = expand_tilde(word, state, is_assign_op);
+        return expand_word_to_pieces(&tilde_word, state, cb);
+    }
+    let bytes = word.as_bytes();
+    let mut i = 0;
+    let mut pieces = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                let next = bytes[i + 1];
+                if next == b'\n' {
+                    i += 2;
+                } else if matches!(next, b'"' | b'\\' | b'$' | b'`' | b'}') {
+                    pieces.push(Piece::Text {
+                        text: (next as char).to_string(),
+                        quoted: true,
+                    });
+                    i += 2;
+                } else {
+                    pieces.push(Piece::Text {
+                        text: "\\".to_owned(),
+                        quoted: true,
+                    });
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i = expand_double_quoted(word, i, state, cb, &mut pieces)?;
+            }
+            b'`' => {
+                let end = scan_backtick(bytes, i, 1)
+                    .map(|(e, _)| e)
+                    .map_err(|e| e.to_string())?;
+                let inner = unescape_backtick(&word[i + 1..end - 1]);
+                let out = (cb.cmd_subst)(state, &inner)?;
+                pieces.push(Piece::Text {
+                    text: out,
+                    quoted: true,
+                });
+                i = end;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'')
+                && state.options.extquote
+                && !state.in_heredoc_expand =>
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    j += if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                pieces.push(Piece::Text {
+                    text: decode_ansi_c(&word[i + 2..j]),
+                    quoted: true,
+                });
+                i = (j + 1).min(bytes.len());
+            }
+            b'$' => {
+                i = expand_dollar(word, i, true, state, cb, &mut pieces)?;
+            }
+            _ => {
+                let seg_start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'"' | b'\\' | b'$' | b'`') {
+                    let ch = word[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+                pieces.push(Piece::Text {
+                    text: word[seg_start..i].to_owned(),
+                    quoted: true,
+                });
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+pub(crate) fn pieces_to_string(pieces: &[Piece]) -> String {
+    let mut s = String::new();
+    for p in pieces {
+        if let Piece::Text { text, .. } = p {
+            s.push_str(text);
+        }
+    }
+    s
+}
+
 /// Expands an unquoted here-document body (expands `$`, `` ` ``, `\$`/`\\`/`\``/`\nl`, keeps quotes literal).
 pub fn expand_heredoc_body(
+    body: &str,
+    state: &mut ShellState,
+    cb: &mut ExpandCallbacks<'_>,
+) -> Result<String, String> {
+    let prev_hd = state.in_heredoc_expand;
+    state.in_heredoc_expand = true;
+    let res = expand_heredoc_inner(body, state, cb);
+    state.in_heredoc_expand = prev_hd;
+    res
+}
+
+fn expand_heredoc_inner(
     body: &str,
     state: &mut ShellState,
     cb: &mut ExpandCallbacks<'_>,
@@ -157,41 +301,4 @@ pub fn expand_heredoc_body(
         }
     }
     Ok(out)
-}
-
-/// Stage 2: Tilde expansion (`~`, `~+`, `~-`, `~user`).
-pub fn expand_tilde(word: &str, state: &ShellState, is_assignment: bool) -> String {
-    if !word.starts_with('~') && !(is_assignment && word.contains(":~")) {
-        return word.to_owned();
-    }
-    if is_assignment && word.contains(':') {
-        return word
-            .split(':')
-            .map(|seg| expand_single_tilde(seg, state))
-            .collect::<Vec<_>>()
-            .join(":");
-    }
-    expand_single_tilde(word, state)
-}
-
-fn expand_single_tilde(word: &str, state: &ShellState) -> String {
-    let Some(rest) = word.strip_prefix('~') else {
-        return word.to_owned();
-    };
-    let slash_pos = rest.find('/').unwrap_or(rest.len());
-    let prefix = &rest[..slash_pos];
-    let suffix = &rest[slash_pos..];
-    if prefix.contains('\'') || prefix.contains('"') || prefix.contains('\\') {
-        return word.to_owned();
-    }
-    let replacement = match prefix {
-        "" => state.get_var_str("HOME"),
-        "+" => state.get_var_str("PWD"),
-        "-" => state.get_var_str("OLDPWD"),
-        user => sys::user_home_dir(user),
-    };
-    match replacement {
-        Some(dir) => format!("'{dir}'{suffix}"),
-        None => word.to_owned(),
-    }
 }

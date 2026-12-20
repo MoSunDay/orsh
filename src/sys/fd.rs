@@ -39,6 +39,16 @@ pub fn dup_cloexec_above(fd: RawFd, min_fd: RawFd) -> io::Result<RawFd> {
     Ok(rc)
 }
 
+/// Duplicates `fd` to an unused descriptor `>= min_fd` without `O_CLOEXEC` (for `{var}` FDs).
+pub fn dup_above(fd: RawFd, min_fd: RawFd) -> io::Result<RawFd> {
+    // SAFETY: `fcntl(F_DUPFD)` only accesses OS fd table.
+    let rc = unsafe { libc::fcntl(fd, libc::F_DUPFD, min_fd) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
+}
+
 /// Clears `FD_CLOEXEC` on `fd`.
 pub fn clear_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fcntl(F_GETFD/F_SETFD)` only modifies fd flags.

@@ -69,12 +69,14 @@ pub fn parse_heredoc_delimiter(raw: &str) -> (String, bool) {
 }
 
 /// Consumes pending here-doc bodies starting right after a newline at `*pos`.
+/// When `allow_eof` is true (non-interactive scripts/`$(...)`), EOF delimits with a warning.
 pub fn consume_pending_heredocs(
     src: &str,
     pos: &mut usize,
     line: &mut usize,
     pending: &mut Vec<PendingHereDoc>,
     tokens: &mut [Token],
+    allow_eof: bool,
 ) -> Result<(), LexError> {
     let items = std::mem::take(pending);
     for item in items {
@@ -97,7 +99,11 @@ pub fn consume_pending_heredocs(
             } else {
                 cmp_line
             };
-            if stripped == item.delimiter {
+            if stripped == item.delimiter
+                || (allow_eof
+                    && nl.is_none()
+                    && stripped.trim_end_matches([' ', '\t']) == item.delimiter)
+            {
                 closed = true;
                 break;
             }
@@ -112,9 +118,18 @@ pub fn consume_pending_heredocs(
             }
         }
         if !closed {
-            return Err(LexError::Incomplete(IncompleteReason::HereDoc(
-                item.delimiter,
-            )));
+            if !allow_eof {
+                return Err(LexError::Incomplete(IncompleteReason::HereDoc(
+                    item.delimiter,
+                )));
+            }
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "orsh: warning: here-document delimited by end-of-file (wanted `{}')\n",
+                    item.delimiter
+                ),
+            );
         }
         if let Some(tok) = tokens.get_mut(item.token_index) {
             tok.kind = TokenKind::HereDocBody {
